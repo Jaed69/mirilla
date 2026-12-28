@@ -14,7 +14,7 @@ jobs:
       matrix:
         system: ["ubuntu:24.04", "ubuntu:26.04", "debian:13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: shellcheck -s sh -e SC1091,SC2016 skills/mirilla/server/* skills/mirilla/local/ca-sign skills/mirilla/local/setup.sh
       - run: python3 -m unittest discover -s tests
         env:

@@ -503,10 +503,13 @@ esac""")
                          [(None, -32600), (2, -32602)])
         deep = "[" * 100000 + "]" * 100000
         ids = ['{"a":1}', "true", "1.5", "[" * 900 + "]" * 900]
-        self.assertEqual(mcp(*(f'{{"id":{number},"method":"ping"}}' for number in ids), deep,
-                             '{"id":1,"method":"ping","params":{"a":' + deep + '}}', call(3, "list_servers", all=True),
-                             '{"id":"a","method":"ping"}', '{"id":null,"method":"ping"}', '{"id":0,"method":"ping"}'),
-                         [(None, -32600)] * 4 + [(None, -32700)] * 2 + [(3, -32602), ("a", None), (None, None), (0, None)])
+        answers = mcp(*(f'{{"id":{number},"method":"ping"}}' for number in ids), deep,
+                      '{"id":1,"method":"ping","params":{"a":' + deep + '}}', call(3, "list_servers", all=True),
+                      '{"id":"a","method":"ping"}', '{"id":null,"method":"ping"}', '{"id":0,"method":"ping"}')
+        # How deep Python can read depends on the computer's stack: both lines are answered, read or not.
+        self.assertIn(answers.pop(4), [(None, -32700), (None, -32600)])
+        self.assertIn(answers.pop(4), [(None, -32700), (1, None)])
+        self.assertEqual(answers, [(None, -32600)] * 4 + [(3, -32602), ("a", None), (None, None), (0, None)])
 
     def test_mounts_never_show_devices_or_options(self):
         self.mounted("/mnt/ro", "ro")
