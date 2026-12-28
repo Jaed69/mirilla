@@ -40,7 +40,37 @@ COPY = {"": 755, "SKILL.md": 644, "local": 755, "local/ca-sign": 755, "local/mir
         "local/mirilla-ca@.service": 644, "local/setup.sh": 644, "mirilla": 755, "server": 755, "server/install.sh": 644,
         "server/mirilla-gate": 755, "server/uninstall.sh": 644}
 RULE = "mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate\n"
-FULL_ONLY = (["containers"], ["container", "web"], ["container-logs", "web"], ["usage"], ["firewall"], ["ssh-config"])
+FULL_ONLY = (["containers"], ["container", "web"], ["container-logs", "web"], ["usage"], ["firewall"], ["ssh-config"],
+             ["deleted-files"])
+# Healthy figures for /proc/meminfo and /proc/loadavg, which otherwise are those of the computer running the tests.
+MEMINFO, LOADAVG = "MemTotal: 1000000 kB\nMemAvailable: 500000 kB\n", "0.10 0.10 0.10 1/100 100\n"
+# Cron lines that carry a secret in every place one can be written.
+CRON = r"""# a comment with hunter2
+MAILTO=hunter2@example.com
+PASSWORD = hunter2
+*/5 * * * * root /usr/local/bin/backup.sh --password hunter2
+0 3 * * Mon-Fri root PGPASSWORD=hunter2 /usr/bin/pg_dump -U hunter2 shop>>/tmp/hunter2
+15 2 * * * root A="x hunter2" B='y hunter2' C=a\ hunter2 run-it hunter2
+@reboot admin /opt/app/start.sh%hunter2
+30 1 1 jan sun root mysql%hunter2
+1 0 * * * root TOKEN=$(cat hunter2) /bin/x
+2 0 * * * root X="$(echo " hunter2 ")" /bin/x
+3 0 * * * root X=${Y:-a hunter2 b} /bin/x
+4 0 * * * root X="unterminated hunter2
+5 0 * * * root X=a;mysql hunter2
+6 0 * * * root X=$'a\' hunter2 ' /bin/x
+7 0 * * * root X=`echo hunter2` /bin/x
+8 0 * * * root "/opt/hunter2 dir/run" x
+9 0 * * * root --password=hunter2
+0 0 * * * nosuchuser hunter2
+0 0 * * * mysqldump hunter2
+1 2 3 hunter2
+0 0 * * hunter2 root x
+hunter2 * * * * root x
+"""
+JOBS = ["*/5 * * * * root backup.sh", "0 3 * * Mon-Fri root pg_dump", "15 2 * * * root run-it",
+        "@reboot admin start.sh", "30 1 1 jan sun root mysql"] + [f"{n} 0 * * * root ?" for n in range(1, 10)] + [
+        "a line not understood"] * 5
 KEYS = "/var/lib/mirilla/.ssh/authorized_keys"
 SLOTS = "/var/lib/mirilla/slot"
 # Gives the client a stand-in authority: none, one that is not listening, one busy twice, one always busy.
@@ -179,6 +209,250 @@ class Mirilla(unittest.TestCase):
         self.assertIn("passwordauthentication", self.ok("ssh-config"))
         self.assertEqual(self.ok("help"), self.ok())
         self.assertIn("no certificate", agent("box", "cert", "example.com").stderr)
+        for question in ("schedule", "deleted-files", "mounts", "pressure"):
+            self.ok(question)
+
+    def put(self, box, path, text):
+        """A file of the box that is gone when the test ends."""
+        root(box, f"mkdir -p $(dirname {path}); cat > {path}", input=text)
+        self.addCleanup(root, box, f"rm -f {path}")
+
+    def over(self, path, text):
+        """Show the server another content for a file, until the test ends."""
+        fake = root(SERVER, "mktemp -p /root fake.XXXXXX").stdout.strip()
+        root(SERVER, f"cat > {fake}; chmod 644 {fake}; mount --bind {fake} {path}", input=text)
+        self.addCleanup(root, SERVER, f"umount {path}; rm {fake}")
+
+    def fstab(self, text):
+        root(SERVER, "cp -p /etc/fstab /root/fstab.keep 2>/dev/null || true; cat > /etc/fstab", input=text)
+        self.addCleanup(root, SERVER, "[ ! -e /root/fstab.keep ] || mv /root/fstab.keep /etc/fstab")
+
+    def mounted(self, point, options="rw"):
+        root(SERVER, f"mkdir -p {point}; mount -t tmpfs -o {options} none {point}")
+        self.addCleanup(root, SERVER, f"umount {point}; rmdir {point}")
+
+    def healthy(self):
+        """A server with nothing to report, whatever the computer running the tests is doing."""
+        self.over("/proc/meminfo", MEMINFO)
+        self.over("/proc/loadavg", LOADAVG)
+        self.fstab("# nothing\n")
+        self.shim(SERVER, "timedatectl", "echo yes")
+        self.shim(SERVER, "df", "echo Filesystem")
+        root(SERVER, "systemctl reset-failed; rm -f /var/run/reboot-required")
+
+    def attention(self):
+        done = agent("box", "status")
+        first, rest = done.stdout.split("\n\n", 1)
+        self.assertEqual(first.splitlines()[0], "## needs attention", done.stderr)
+        self.assertIn("## memory", rest)
+        return first.splitlines()[1:]
+
+    def test_status_says_first_what_is_wrong(self):
+        self.healthy()
+        self.assertEqual(self.attention(), ["nothing found"])
+        self.over("/proc/meminfo", "MemTotal: 1000000 kB\nMemAvailable: 50000 kB\n")
+        self.over("/proc/loadavg", "0.10 0.10 9999.00 1/100 100\n")
+        self.mounted("/mnt/ro", "ro")
+        self.mounted("/mnt/asked-ro", "ro")
+        self.fstab("/dev/x /mnt/missing ext4 defaults 0 0\n/dev/y /mnt/ro ext4 defaults 0 0\n"
+                   "/dev/z /mnt/asked-ro ext4 ro 0 0\n/dev/w /mnt/later ext4 noauto 0 0\n")
+        self.shim(SERVER, "timedatectl", "echo no")
+        self.shim(SERVER, "df", r"""echo Filesystem
+case $1 in
+    -PTi) printf '/dev/a ext4 100 95 5 95%% /srv\n/dev/b tmpfs 9 9 0 100%% /run\n/dev/c vfat 0 0 0 - /boot/efi\n' ;;
+    -PT) printf '%s\n' '/dev/a ext4 100 90 10 90% /' '/dev/d ext4 100 89 11 89% /fine' '/dev/e squashfs 1 1 0 100% /snap/x' \
+        'overlay overlay 1 1 0 100% /layer' 'efivarfs efivarfs 1 1 0 99% /sys/firmware/efi/efivars' \
+        '/dev/f tmpfs 1 1 0 100% /run' '/dev/h xfs 100 99 1 99% /mnt/my disk' ;;
+esac""")
+        root(SERVER, "touch /var/run/reboot-required")
+        self.addCleanup(root, SERVER, "rm /var/run/reboot-required; systemctl reset-failed")
+        root(SERVER, "systemd-run --unit=broken /bin/false", check=False)
+        time.sleep(1)
+        cpus = root(SERVER, "nproc").stdout.strip()
+        self.assertEqual(self.attention(), [
+            "failed service: broken.service", "disk /: 90% of its space used", "disk /mnt/my disk: 99% of its space used",
+            "disk /srv: 95% of its inodes used", "low memory: 5% available",
+            f"high load: 9999.00 over the last 15 minutes, with {cpus} processors", "reboot pending",
+            "not mounted: /mnt/missing (it is in fstab)", "read-only: /mnt/ro (fstab wants it writable)",
+            "clock not synchronised"])
+
+    def test_status_names_the_checks_it_cannot_run(self):
+        self.healthy()
+        for tool in ("systemctl", "df", "timedatectl"):
+            self.shim(SERVER, tool, "exit 1")
+        self.over("/proc/meminfo", "MemTotal: 1000000 kB\n")
+        self.assertEqual(self.attention(), [
+            "nothing found", "not checked: failed services", "not checked: disk space", "not checked: disk inodes",
+            "not checked: memory", "not checked: clock"])
+        # A server without timedatectl has no clock to ask about.
+        root(SERVER, "rm /usr/local/sbin/timedatectl; mv /usr/bin/timedatectl /usr/bin/timedatectl.away")
+        self.addCleanup(root, SERVER, "mv /usr/bin/timedatectl.away /usr/bin/timedatectl")
+        self.assertNotIn("not checked: clock", self.attention())
+
+    def test_schedule_shows_programs_and_never_their_arguments(self):
+        self.put(SERVER, "/etc/crontab", "SHELL=/bin/sh\n17 *\t* * *\troot    cd / && run-parts --report /etc/cron.hourly\n")
+        self.put(SERVER, "/etc/cron.d/mirilla-test", CRON)
+        self.put(SERVER, "/etc/cron.d/closed", "0 1 * * * root /bin/true hunter2\n")
+        root(SERVER, "chmod 600 /etc/cron.d/closed")
+        self.put(SERVER, "/etc/cron.weekly/rotate-it", "#!/bin/sh\n# hunter2\n")
+        self.put(SERVER, "/var/spool/cron/crontabs/admin",
+                 "# hunter2\nAPI_KEY=hunter2\n* * * * * /home/admin/sync.sh hunter2\n@daily curl -H hunter2 x\n")
+        for unit, text in (("nightly.service", "[Service]\nExecStart=/bin/true\n"),
+                           ("nightly.timer", "[Unit]\nDescription=run --password hunter2\n[Timer]\nOnCalendar=daily\n")):
+            self.put(SERVER, "/etc/systemd/system/" + unit, text)
+        self.addCleanup(root, SERVER, "systemctl stop nightly.timer; systemctl daemon-reload")
+        root(SERVER, "systemctl daemon-reload; systemctl start nightly.timer")
+
+        def jobs(out, path):
+            return [line.split(": ", 1)[1] for line in out.splitlines() if line.startswith(path + ": ")]
+
+        out = self.ok("schedule")
+        self.assertNotIn("hunter2", out)
+        self.assertRegex(out, r"(?m)^NEXT .*LAST .*UNIT")
+        self.assertRegex(out, r"(?m)\snightly\.timer\s")
+        self.assertEqual(jobs(out, "/etc/cron.d/mirilla-test"), JOBS)
+        self.assertEqual(jobs(out, "/etc/cron.d/closed"), ["0 1 * * * root true"])
+        self.assertIn("/etc/cron.weekly/rotate-it\n", out)
+        self.assertEqual(jobs(out, "/etc/crontab"), ["17 * * * * root cd"])
+        self.assertEqual(jobs(out, "/var/spool/cron/crontabs/admin"), ["* * * * * admin sync.sh", "@daily admin curl"])
+        self.assertNotIn("not read", out)
+        # Basic mode needs no root, and says what it did not read.
+        self.addCleanup(self.readd)
+        self.assertEqual(self.add_basic().returncode, 0)
+        out = self.ok("schedule")
+        self.assertNotIn("hunter2", out)
+        self.assertEqual(jobs(out, "/etc/cron.d/mirilla-test"), JOBS)
+        self.assertEqual(jobs(out, "/etc/cron.d/closed"), ["not read (needs full mode)"])
+        self.assertIn("users' crontabs were not read (needs full mode)\n", out)
+        self.assertNotIn("sync.sh", out)
+
+    def test_deleted_files_that_still_use_disk(self):
+        hold = ("cd /var/tmp; dd if=/dev/zero of=big bs=1M count=3 status=none; dd if=/dev/zero of=half bs=1K "
+                "count=512 status=none; echo x > /dev/shm/in-memory; exec 3<big 4<half 5</dev/shm/in-memory; "
+                "newline=$'odd\\nfake'; echo x > \"$newline\"; exec 6<\"$newline\"; rm \"$newline\"; "
+                "for i in $(seq 55); do echo x > small$i; exec {f}<small$i; rm small$i; done; "
+                "rm big half /dev/shm/in-memory; touch ready; "
+                "bash -c 'while :; do /bin/sleep 1; done' && true")
+        self.put(SERVER, "/root/hold.sh", hold)
+        docker("exec", "-d", SERVER, "bash", "/root/hold.sh", "--password=hunter2")
+        self.addCleanup(root, SERVER, "pkill -f '^bash /root/hold.sh'; pkill -f '^bash -c while'; rm /var/tmp/ready",
+                        check=False)
+        for _ in range(50):
+            if root(SERVER, "test -e /var/tmp/ready", check=False).returncode == 0:
+                break
+            time.sleep(0.1)
+        out = self.ok("deleted-files")
+        lines = out.splitlines()
+        self.assertRegex(lines[1], r"^ *3\.0 MB +\d+ +bash +/var/tmp/big \(and \d+ more\)$")
+        self.assertRegex(lines[2], r"^ *0\.5 MB +\d+ +bash +/var/tmp/half \(and \d+ more\)$")
+        self.assertEqual(len(lines), 52, out)  # a heading, fifty files and the total
+        total = re.fullmatch(r"total: 3\.5 MB in (\d+) files", lines[-1])
+        self.assertGreaterEqual(int(total.group(1)), 58)
+        for text in ("hunter2", "in-memory", "memfd"):
+            self.assertNotIn(text, out)
+        self.assertEqual([line for line in lines if line.startswith("fake")], [])
+
+    def test_mounts_never_show_devices_or_options(self):
+        self.mounted("/mnt/ro", "ro")
+        self.fstab("# hunter2\n"
+                   "//ana:hunter2@nas/share /mnt/missing cifs username=ana,password=hunter2 0 0\n"
+                   "/dev/sdz9 /mnt/ro ext4 defaults 0 2\n/dev/sdz8 /mnt/later ext4 noauto,password=hunter2 0 0\n"
+                   "/dev/sdz7 none swap sw 0 0\nnas:/export /mnt/my\\040share/ nfs4 password=hunter2 0 0\n"
+                   "/mnt/shifted cifs password=hunter2 0 0\n//nas/x /mnt/typo password=hunter2 0 0\n")
+        out = self.ok("mounts")
+        lines = out.splitlines()
+        for line in ("/ overlay rw", "/mnt/ro tmpfs ro", "/mnt/missing cifs not mounted",
+                     "/mnt/later ext4 not mounted (noauto)", "/mnt/my share nfs4 not mounted"):
+            self.assertIn(line, lines)
+        self.assertEqual([line for line in lines if not re.fullmatch(
+            r"/.*? [A-Za-z0-9._-]+ (rw|ro|not mounted( \(noauto\))?)", line)], [])
+        for text in ("hunter2", "nas", "sdz", "password", "/proc ", "tmpfs rw"):
+            self.assertNotIn(text, out)
+
+    def test_pressure_says_what_is_missing(self):
+        out = self.ok("pressure")
+        self.assertIn("## pressure io\nsome avg10=", out)
+        self.assertRegex(out, r"(?m)^## vmstat\nprocs ")
+        root(SERVER, "mount -t tmpfs none /proc/pressure; mv /usr/bin/vmstat /usr/bin/vmstat.away")
+        self.addCleanup(root, SERVER, "umount /proc/pressure; mv /usr/bin/vmstat.away /usr/bin/vmstat")
+        out = self.ok("pressure")
+        for text in ("/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io", "vmstat"):
+            self.assertIn(f"not on this server: {text}\n", out)
+
+    def test_web_asks_this_server_only(self):
+        root(SERVER, "cd /root && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
+                     "-subj /CN=site.test -addext subjectAltName=DNS:site.test -keyout web.key -out web.pem 2>/dev/null")
+        stop = "pkill -x openssl || true; sleep 0.3"
+        self.addCleanup(root, SERVER, stop)
+
+        def serve(command):
+            root(SERVER, stop)
+            docker("exec", "-d", "-w", "/root", SERVER, "sh", "-c", command)
+            time.sleep(1)
+
+        def web(domain):
+            done = agent("box", "web", domain)
+            self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
+            return done.stdout
+
+        server = "openssl s_server -quiet -accept 443 -cert web.pem -key web.key"
+        self.assertEqual(web("site.test"), "no answer: connection refused on port 443 of this server\n")
+        serve(server + " -www")
+        self.assertRegex(web("site.test"), r"^status: 200\nseconds: [\d.]+\ncertificate: not accepted\n$")
+        root(SERVER, "cp /root/web.pem /usr/local/share/ca-certificates/site-test.crt; update-ca-certificates")
+        self.addCleanup(root, SERVER, "rm /usr/local/share/ca-certificates/site-test.crt; update-ca-certificates -f")
+        self.assertRegex(web("site.test"), r"^status: 200\nseconds: [\d.]+\ncertificate: accepted\n$")
+        # Another name, and also an address, are still asked of this server.
+        for domain in ("other.test", "192.0.2.7"):
+            self.assertRegex(web(domain), r"^status: 200\n(.*\n)certificate: not accepted\n$")
+        # No redirect is followed and no body is shown.
+        serve("(printf 'HTTP/1.1 301 Moved\\r\\nLocation: https://other.test/hunter2\\r\\nContent-Length: 7\\r\\n"
+              "Connection: close\\r\\n\\r\\nhunter2'; sleep 20) | " + server)
+        out = web("site.test")
+        self.assertRegex(out, r"^status: 301\n")
+        self.assertNotIn("hunter2", out)
+        serve("sleep 30 | " + server)
+        self.assertEqual(web("site.test"), "no answer in 10 seconds\n")
+        for domain in ("-x", "a_b", "site.test:22", "user@site.test"):
+            with self.subTest(domain):
+                done = agent("box", "web", domain)
+                self.assertEqual((done.returncode, done.stdout, done.stderr),
+                                 (2, "", f"mirilla-gate: not a valid domain: {domain}\n"))
+        root(SERVER, "mv /usr/bin/curl /usr/bin/curl.away")
+        self.addCleanup(root, SERVER, "mv /usr/bin/curl.away /usr/bin/curl")
+        self.assertEqual(agent("box", "web", "site.test").stderr, "mirilla-gate: curl is not on this server\n")
+
+    def test_busybox_answers_status_mounts_and_schedule(self):
+        files = ("printf '/dev/x /mnt/missing ext4 defaults 0 0\\n//nas/s /mnt/s cifs password=hunter2 0 0\\n' "
+                 "> /etc/fstab; mkdir -p /etc/cron.d /var/lib/mirilla; cat > /etc/cron.d/mirilla-test; ")
+
+        def busybox(question, full=False):
+            mark = ": > /var/lib/mirilla/full; " if full else ""
+            done = docker("run", "--rm", "-i", "-v", os.path.join(TOOL, "server") + ":/s:ro", "alpine", "sh", "-c",
+                          files + mark + f"sh /s/mirilla-gate run {question}", input=CRON, check=False)
+            self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
+            self.assertNotIn("hunter2", done.stdout)
+            return done.stdout
+
+        out = busybox("status")
+        self.assertTrue(out.startswith("## needs attention\n"), out)
+        for line in ("not mounted: /mnt/missing (it is in fstab)", "not checked: failed services"):
+            self.assertIn(line + "\n", out)
+        out = busybox("mounts")
+        for line in ("/ overlay rw", "/mnt/missing ext4 not mounted", "/mnt/s cifs not mounted"):
+            self.assertIn(line + "\n", out)
+        for full in (False, True):
+            out = busybox("schedule", full)
+            jobs = [line.split(": ", 1)[1] for line in out.splitlines() if line.startswith("/etc/cron.d/mirilla-test: ")]
+            # There is no account "admin" on this one.
+            self.assertEqual(jobs, [job if "admin" not in job else "a line not understood" for job in JOBS])
+            self.assertIn("no systemctl on this server\n", out)
+            self.assertEqual("users' crontabs were not read" in out, not full)
+            self.assertEqual("/var/spool/cron/crontabs/root: " in out, full, out)
+        held = ("mkdir -p /var/lib/mirilla; : > /var/lib/mirilla/full; head -c 2097152 /dev/zero > /root/big; "
+                "exec 3</root/big; rm /root/big; sh /s/mirilla-gate run deleted-files")
+        done = docker("run", "--rm", "-v", os.path.join(TOOL, "server") + ":/s:ro", "alpine", "sh", "-c", held)
+        self.assertRegex(done.stdout, r"(?m)^ *2\.0 MB +\d+ +\S+ +/root/big( \(and \d+ more\))?\ntotal: 2\.0 MB in 1 files$")
 
     def test_hides_secrets_in_logs(self):
         out = self.ok("container-logs", "web", "--lines", "5", "--since", "1h")

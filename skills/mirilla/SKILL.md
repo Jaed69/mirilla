@@ -12,10 +12,21 @@ If the `mirilla` command is missing, the computer is not set up: give the user `
 ```sh
 mirilla list                    # the servers
 mirilla NAME help               # everything a server answers
-mirilla NAME status
+mirilla NAME status             # starts with what is wrong
 mirilla NAME containers
 mirilla NAME container-logs web --since 2h --lines 500 | grep -i error
 ```
+
+## Which question
+
+| To know | Ask |
+| --- | --- |
+| What is wrong | `status`: read `needs attention` first; `not checked: X` means nobody looked at X |
+| What runs on a schedule | `schedule`: timers and cron jobs, programs without their arguments |
+| Disk full although files were deleted | `deleted-files` `[full]` |
+| A disk or share missing or read-only | `mounts` |
+| Why it is slow | `pressure`, `processes` |
+| Whether a website answers | `web DOMAIN`: asked from the server itself, so it says nothing about DNS or the firewall in front |
 
 ## Two modes
 
