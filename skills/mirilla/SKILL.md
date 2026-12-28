@@ -15,7 +15,20 @@ mirilla NAME help               # everything a server answers
 mirilla NAME status             # starts with what is wrong
 mirilla NAME containers
 mirilla NAME container-logs web --since 2h --lines 500 | grep -i error
+mirilla web1,web2 status        # several at once, each under "=== NAME"
+mirilla all updates             # every server
+mirilla --json all status       # one JSON array: server, question, ok, exit_code, output, errors
 ```
+
+With several servers the exit code is 0 only if all answered well, else the highest one; a server that fails does not hide the others.
+
+## As an MCP server
+
+`mirilla mcp` speaks MCP over stdio and offers two read-only tools, `list_servers` and `look`; the user adds it with `claude mcp add mirilla -- mirilla mcp`. It cannot set up, add or remove anything.
+
+## Trying it
+
+`mirilla demo` shows the whole thing on a throwaway server in Docker, with no setup, no sudo and nothing of the user's: what `add` installs, two answers, two refusals and the removal. Before setup: `python3 FOLDER_OF_THIS_FILE/mirilla demo`.
 
 ## Which question
 
@@ -37,7 +50,7 @@ A server is in basic mode unless its owner added it with `--full`. In basic mode
 These need the user's password or administrator key. Give the command; do not run it.
 
 ```sh
-mirilla setup                                  # prepare this computer, once; again to update
+python3 FOLDER_OF_THIS_FILE/mirilla setup      # prepare this computer, and update it from this folder
 mirilla add NAME USER@HOST -i KEY --show       # what would change on the server; touches nothing
 mirilla add NAME USER@HOST -i KEY              # basic mode
 mirilla add NAME USER@HOST -i KEY --full       # full mode, with one sudo rule
@@ -45,7 +58,7 @@ mirilla remove NAME USER@HOST -i KEY           # take the access out and check t
 mirilla setup --remove                         # take mirilla out of this computer and check
 ```
 
-`setup` installs a root-owned copy of this folder in `/usr/local/lib/mirilla`; `add` and `remove` run from that copy. `remove` takes out the access of every computer, not only this one. `setup --remove` destroys the sealed key and leaves the servers' access until `remove`.
+`setup` installs a root-owned copy of this folder in `/usr/local/lib/mirilla`; `add` and `remove` run from that copy. After an update, run `setup` from the new folder, then `add` each server again, with `--full` again if it had it: the mode is what the last `add` said. `remove` takes out the access of every computer, not only this one. `setup --remove` destroys the sealed key and leaves the servers' access until `remove`.
 
 ## Rules
 
@@ -68,7 +81,7 @@ mirilla setup --remove                         # take mirilla out of this comput
 | `Host key verification failed` | The server is not the one registered. Stop and tell the user |
 | `not allowed` | Outside the list; see `help` |
 | `answers only what needs no administrator rights` | The server is in basic mode; only the owner can change it, with `add --full` |
-| `this copy differs from the installed one` | The installed copy ran; the user runs `setup` to update it |
+| `this copy differs from the installed one` | The installed copy ran; to update it the user runs the `setup` command the message gives |
 | `something is left on the server`, `still there: ...` | A removal is not complete; show the user the list |
 | `logger is not on this server`, `flock is not on this server` | It answers nothing without them; the user installs `util-linux` there |
 | `this question could not be logged` | The answer is good, but the server's log is not working; tell the user |

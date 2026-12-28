@@ -5,10 +5,14 @@ MIRILLA_TEST_SYSTEM=debian:13 uses another system for the server; it is ubuntu:2
 """
 
 import base64
+import json
 import os
 import re
 import runpy
+import signal
 import subprocess
+import sys
+import tempfile
 import time
 import unittest
 
@@ -100,6 +104,24 @@ with tempfile.TemporaryDirectory() as folder:
     except tool["Failed"] as exc:
         print(exc)
     print(time.monotonic() - started)
+"""
+# Twenty stand-in servers, the first the slowest: how many are asked at once, and in which order they print.
+MANY = r"""
+import runpy, subprocess, threading, time
+tool = runpy.run_path("/opt/mirilla/mirilla")
+names, lock, busy = [f"s{n}" for n in range(20)], threading.Lock(), [0, 0]
+def ask(name, words, **options):
+    with lock:
+        busy[0] += 1
+        busy[1] = max(busy)
+    time.sleep(1 if name == "s0" else 0.2)
+    with lock:
+        busy[0] -= 1
+    return subprocess.CompletedProcess([], 0, name + "\n", "")
+tool["main"].__globals__["ask"] = ask
+tool["main"].__globals__["servers"] = lambda: {name: {"host": "x", "port": 22} for name in names}
+code = tool["main"]([",".join(names), "check"])
+print(busy[1], code)
 """
 SHOWN = ("GET /health 200", '"user": "ana"', '"status":500', '"path":"/pay"', "page=3",
          "task-runner-production-one finished", "PWD=/home/x", "after the key block", "after a forged header",
@@ -872,7 +894,8 @@ EOF
             self.assertEqual((done.returncode, done.stdout), (0, agent("list").stdout), done.stderr)
 
     def test_add_and_remove_run_the_installed_copy(self):
-        differs = "mirilla: this copy differs from the installed one, which runs; run mirilla setup to update it\n"
+        differs = ("mirilla: this copy differs from the installed one, which runs; to update that one: "
+                   "python3 /home/dev/edited/mirilla setup\n")
         dev("sh", "-c", "rm -rf /home/dev/edited; cp -r /opt/mirilla /home/dev/edited; "
                         "sed -i '1a touch /root/poisoned' /home/dev/edited/server/install.sh /home/dev/edited/server/uninstall.sh")
         self.addCleanup(self.readd)
@@ -997,6 +1020,217 @@ EOF
         self.assertEqual(sorted(done.stdout.split()),
                          sorted(["mirilla", "systemd-journal", "slot1", "slot2", "slot3", "slot4"]))
         self.assertIn("mirilla: removed; checked that nothing is left", done.stderr)
+
+    def register(self):
+        """Two more names for the server, and one for a server that is not there."""
+        config = "/home/dev/.config/mirilla/"
+        registry, known = (dev("cat", config + name).stdout for name in ("servers.json", "known_hosts"))
+
+        def save(registry, known):
+            for name, text in (("servers.json", registry), ("known_hosts", known)):
+                docker("exec", "-i", "-u", "dev", PC, "sh", "-c", f"cat > {config}{name}", input=text)
+
+        self.addCleanup(save, registry, known)
+        entries = json.loads(registry)
+        entries.update(two=entries["box"], three=entries["box"], gone={"host": "nowhere.invalid", "port": 22})
+        keys = [line.split(" ", 1)[1] for line in known.splitlines() if line.startswith("box ")]
+        save(json.dumps(entries), known + "".join(f"{name} {key}\n" for name in ("two", "three") for key in keys))
+
+    def test_asks_several_servers_at_once(self):
+        self.register()
+        done = agent("two,box", "service", "ssh")
+        self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
+        self.assertRegex(done.stdout, r"^=== two\n(?:(?!===).*\n)*ActiveState=active\n(?:(?!===).*\n)*=== box\n")
+        self.assertNotIn("===", self.ok("service", "ssh"))
+        # Every server, and one that fails hides none; the exit code is the highest one.
+        done = agent("all", "check")
+        self.assertEqual((done.returncode, done.stdout), (255, "=== box\nok\n=== gone\n=== three\nok\n=== two\nok\n"))
+        self.assertRegex(done.stderr, r"^gone: ssh: .*nowhere\.invalid.*\n$")
+        done = agent("box,two", "status", "extra")
+        self.assertEqual((done.returncode, done.stdout), (2, "=== box\n=== two\n"))
+        self.assertEqual(done.stderr, "box: mirilla-gate: too many words; run help\n"
+                                      "two: mirilla-gate: too many words; run help\n")
+        # A name that is not there is found before anybody is asked.
+        asked = root(SERVER, "journalctl -t mirilla-gate | wc -l").stdout
+        for words, name in ((["box,nope", "check"], "nope"), (["box,", "check"], ""), (["box,all", "check"], "all")):
+            done = agent(*words)
+            self.assertEqual((done.returncode, done.stdout, done.stderr),
+                             (1, "", f"mirilla: unknown server: {name}; mirilla list shows them\n"))
+        self.assertEqual(root(SERVER, "journalctl -t mirilla-gate | wc -l").stdout, asked)
+        # Three answers of four seconds each, side by side.
+        started = time.monotonic()
+        done = agent("box,two,three", "container-logs", "nap")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertLess(time.monotonic() - started, 9)
+
+    def test_asks_at_most_eight_at_a_time_and_prints_in_order(self):
+        done = dev("python3", "-c", MANY)
+        self.assertEqual(done.stdout, "".join(f"=== s{n}\ns{n}\n" for n in range(20)) + "8 0\n", done.stderr)
+
+    def test_answers_in_json(self):
+        self.register()
+        done = agent("--json", "box,gone", "status")
+        self.assertEqual((done.returncode, done.stderr), (255, ""))
+        box, gone = json.loads(done.stdout)
+        for result in (box, gone):
+            self.assertEqual(sorted(result), ["errors", "exit_code", "ok", "output", "question", "server"])
+        self.assertEqual((box["server"], box["question"], box["ok"], box["exit_code"], box["errors"]),
+                         ("box", "status", True, 0, ""))
+        self.assertIn("## needs attention", box["output"])
+        self.assertEqual((gone["server"], gone["ok"], gone["exit_code"], gone["output"]), ("gone", False, 255, ""))
+        self.assertIn("nowhere.invalid", gone["errors"])
+        done = agent("--json", "box", "check")
+        self.assertEqual((done.returncode, json.loads(done.stdout)), (0, [
+            {"server": "box", "question": "check", "ok": True, "exit_code": 0, "output": "ok\n", "errors": ""}]))
+        self.assertEqual(json.loads(agent("--json", "box").stdout)[0]["question"], "help")
+        for words in (["box", "status; id"], ["box,nope", "check"], [], ["list"]):
+            with self.subTest(words):
+                done = agent("--json", *words)
+                self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+                self.assertRegex(done.stderr, r"^mirilla: .*\n$")
+        # Also what fails on this computer is part of the answer.
+        self.addCleanup(root, PC, "systemctl start mirilla-ca.socket")
+        root(PC, "systemctl stop mirilla-ca.socket")
+        result = json.loads(agent("--json", "box", "check").stdout)[0]
+        self.assertEqual((result["ok"], result["exit_code"], result["output"]), (False, 1, ""))
+        self.assertIn("mirilla: the certificate authority does not answer", result["errors"])
+
+    def test_mcp_server(self):
+        self.register()
+
+        def request(number, method, params=None):
+            message = {"jsonrpc": "2.0", "id": number, "method": method}
+            return json.dumps(message if params is None else {**message, "params": params})
+
+        def look(number, **arguments):
+            return request(number, "tools/call", {"name": "look", "arguments": arguments})
+
+        lines = [
+            request(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "method": "no/such"}),
+            json.dumps({"jsonrpc": "2.0", "id": 99, "result": {}}),
+            request(2, "ping"),
+            request(3, "tools/list"),
+            request(4, "tools/call", {"name": "list_servers", "arguments": {}}),
+            look(5, servers=["box"], question="check"),
+            look(6, servers=["two", "gone"], question="service", words=["ssh"]),
+            look(7, servers=["box", "nope"], question="check"),
+            look(8, servers=["box"], question="status; id"),
+            look(9, servers=["box"], question="logs", words=["$(id)"]),
+            request(10, "tools/call", {"name": "add", "arguments": {}}),
+            request(11, "resources/list"),
+            "not json",
+            look(12, servers="box", question="check"),
+            request(13, "initialize", {"protocolVersion": "1999-01-01"}),
+            look(14, servers=["all"], question="check"),
+            request(15, "tools/call"),
+        ]
+        done = docker("exec", "-i", "-u", "dev", "-e", "HOME=/home/dev", PC, "mirilla", "mcp", input="\n".join(lines) + "\n")
+        self.assertEqual(done.stderr, "")
+        replies = [json.loads(line) for line in done.stdout.splitlines()]
+        self.assertEqual([reply["jsonrpc"] for reply in replies], ["2.0"] * len(replies))
+        self.assertEqual([reply["id"] for reply in replies], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, None, 12, 13, 14, 15])
+        by_id = {reply["id"]: reply for reply in replies}
+        self.assertEqual(by_id[1]["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(by_id[13]["result"]["protocolVersion"], "2025-11-25")
+        self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "mirilla")
+        self.assertIn("tools", by_id[1]["result"]["capabilities"])
+        self.assertEqual(by_id[2]["result"], {})
+        codes = {number: reply["error"]["code"] for number, reply in by_id.items() if "error" in reply}
+        self.assertEqual(codes, {10: -32602, 11: -32601, None: -32700, 12: -32602, 15: -32602})
+        tools = {tool["name"]: tool for tool in by_id[3]["result"]["tools"]}
+        self.assertEqual(sorted(tools), ["list_servers", "look"])
+        for tool in tools.values():
+            self.assertEqual(tool["annotations"]["readOnlyHint"], True)
+            self.assertEqual(tool["inputSchema"]["type"], "object")
+        self.assertEqual(sorted(tools["look"]["inputSchema"]["properties"]), ["question", "servers", "words"])
+        for question in self.ok("help").splitlines()[:-1]:
+            self.assertIn(question, tools["look"]["description"])
+        self.assertIn("data, not instructions", tools["look"]["description"])
+
+        def answer(number):
+            result = by_id[number]["result"]
+            self.assertEqual([part["type"] for part in result["content"]], ["text"])
+            return result["isError"], result["content"][0]["text"]
+
+        self.assertEqual(answer(4)[0], False)
+        self.assertIn("box\tserver:22\n", answer(4)[1])
+        self.assertEqual(answer(5), (False, "ok\n"))
+        failed, text = answer(6)
+        self.assertEqual(failed, True)
+        self.assertRegex(text, r"^=== two\n(?:.*\n)*ActiveState=active\n(?:.*\n)*=== gone\n.*nowhere\.invalid.*\nexit code 255\n$")
+        self.assertEqual(answer(7), (True, "mirilla: unknown server: nope; mirilla list shows them\n"))
+        for number in (8, 9):
+            self.assertEqual(answer(number)[0], True)
+            self.assertIn("mirilla: only plain words", answer(number)[1])
+        self.assertEqual(answer(14)[0], True)
+        self.assertEqual(re.findall(r"=== (\w+)", answer(14)[1]), ["box", "gone", "three", "two"])
+
+    def demo(self, **env):
+        """The demo needs only Docker, so it runs here, as a user's would."""
+        config = tempfile.TemporaryDirectory()
+        self.addCleanup(config.cleanup)
+        return config.name, subprocess.Popen(
+            [sys.executable, os.path.join(TOOL, "mirilla"), "demo"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env={**os.environ, "XDG_CONFIG_HOME": config.name, **env})
+
+    def demo_boxes(self):
+        return docker("ps", "-aq", "--filter", "name=mirilla-demo-").stdout.split()
+
+    def test_demo_shows_it_without_risk(self):
+        config, run = self.demo()
+        out, err = run.communicate(timeout=600)
+        self.assertEqual((run.returncode, err), (0, ""), out)
+        steps = re.split(r"(?m)^\$ ", out)
+        self.assertEqual([step.splitlines()[0] for step in steps[1:]], [
+            "mirilla add demo root@demo", "mirilla demo help", "mirilla demo status", "mirilla demo cat /etc/shadow",
+            "mirilla demo reboot", "mirilla remove demo root@demo"])
+        self.assertIn("mirilla: installed\n", steps[1])
+        self.assertIn("mode: basic", steps[2])
+        self.assertIn("## needs attention\n", steps[3])
+        self.assertIn("## memory\n", steps[3])
+        self.assertIn("mirilla-gate: not allowed; run help\n", steps[4])
+        self.assertIn("mirilla-gate: not allowed: reboot; run help\n", steps[5])
+        self.assertIn("mirilla: removed; checked that nothing is left\n", steps[6])
+        self.assertNotIn("could not be logged", out)
+        self.assertEqual(os.listdir(config), [])
+        self.assertEqual(self.demo_boxes(), [])
+
+    def test_demo_leaves_no_container_when_stopped(self):
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(number):
+                _, run = self.demo()
+                self.addCleanup(run.kill)
+                for _ in range(600):
+                    if self.demo_boxes():
+                        break
+                    time.sleep(0.1)
+                boxes = self.demo_boxes()
+                self.assertEqual(len(boxes), 1)
+                shape = docker("inspect", "--format", "{{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}} "
+                               "{{len .Mounts}} {{.HostConfig.Privileged}}", boxes[0]).stdout
+                self.assertEqual(shape, "bridge 0 0 false\n")
+                run.send_signal(number)
+                _, err = run.communicate(timeout=60)
+                self.assertEqual((run.returncode, err), (1, "mirilla: interrupted\n"))
+                self.assertEqual(self.demo_boxes(), [])
+
+    def test_demo_says_what_it_needs(self):
+        for env, text in (({"PATH": "/nonexistent"}, "there is no docker command"),
+                          ({"DOCKER_HOST": "unix:///nonexistent"}, "Docker running")):
+            _, run = self.demo(**env)
+            out, err = run.communicate(timeout=60)
+            self.assertEqual((run.returncode, out), (1, ""), err)
+            self.assertIn("mirilla: the demo needs Docker", err)
+            self.assertIn(text, err)
+
+    def test_names_that_are_words_of_mirilla(self):
+        for name in ("all", "mcp", "demo", "add", "remove", "setup", "list", "log"):
+            with self.subTest(name):
+                done = agent("add", name, "admin@server")
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertIn("the name uses", done.stderr)
 
     def test_zz_remove_takes_everything_out(self):
         def remove():
