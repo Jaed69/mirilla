@@ -31,7 +31,7 @@ WORD = re.compile(r"[A-Za-z0-9_.@:-]+")
 COMMANDS = ("setup", "add", "remove", "list", "log", "mcp", "demo")
 RESERVED = COMMANDS + ("all",)  # no server takes these names
 AT_ONCE = 8  # servers asked at the same time
-PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")  # of MCP, the latest last
+PROTOCOLS = ("2024-11-05", "2025-06-18", "2025-11-25")  # of MCP, the latest last; 2025-03-26 asks for batches
 DEMO_IMAGE = "ubuntu:24.04"
 
 

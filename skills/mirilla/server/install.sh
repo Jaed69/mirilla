@@ -44,8 +44,10 @@ if id mirilla >/dev/null 2>&1; then
 elif command -v useradd >/dev/null; then
     useradd --system --user-group --no-create-home --home-dir "$home" --shell /bin/sh mirilla
 else
+    trap '' HUP INT TERM  # stopped between the two, the group would look like somebody else's
     addgroup -S mirilla
     adduser -S -D -H -h "$home" -s /bin/sh -G mirilla mirilla || { delgroup mirilla; exit 3; }
+    trap 'exit 1' HUP INT TERM
 fi
 echo 'mirilla:*' | chpasswd -e  # no password can ever match; certificates still work
 # Everything belongs to root, so the account cannot widen its own access.
@@ -69,10 +71,6 @@ journal=
 if getent group systemd-journal >/dev/null; then journal=1; fi
 joined() { case " $(id -nG mirilla) " in *" systemd-journal "*) return 0 ;; *) return 1 ;; esac; }
 if [ "$mode" = full ]; then
-    if joined; then
-        if command -v gpasswd >/dev/null; then gpasswd -d mirilla systemd-journal >/dev/null
-        else delgroup mirilla systemd-journal; fi
-    fi
     [ -d /etc/sudoers.d ] || install -d -m 750 /etc/sudoers.d
     rule=$(mktemp)
     # No arguments in the rule: the program checks its words, and sudo-rs takes no wildcards there.
@@ -87,6 +85,11 @@ if [ "$mode" = full ]; then
     install -m 440 -o root -g root "$rule" "$sudoers"
     : > "$home/full"  # tells the program that it may use the rule
     chmod 644 "$home/full"
+    # Last, so a step that fails above leaves basic mode working.
+    if joined; then
+        if command -v gpasswd >/dev/null; then gpasswd -d mirilla systemd-journal >/dev/null
+        else delgroup mirilla systemd-journal; fi
+    fi
 else
     rm -f "$home/full" "$sudoers"
     if [ -n "$journal" ] && ! joined; then

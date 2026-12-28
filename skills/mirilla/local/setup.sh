@@ -14,6 +14,7 @@ cleanup() {
     if [ -n "$work" ]; then rm -rf "$work"; fi
     # Stopped between the two steps of the swap: the previous copy goes back.
     [ -d "$lib" ] || [ ! -d "$lib.old" ] || mv "$lib.old" "$lib"
+    [ ! -d "$lib" ] || rm -rf "$lib.old"
     rm -rf "$lib.new" "$etc/ca.cred.new"
 }
 # The copy is made from files a program of the user can edit: only plain files in plain folders are taken, so

@@ -46,4 +46,4 @@ A copy of the tool in `/usr/local/lib/mirilla`, the command `/usr/local/bin/miri
 
 ## Leaving
 
-`mirilla remove NAME USER@HOST -i KEY` takes everything out and checks that the account, the group, the folder, the program and the rule are gone. Something with the same name that Mirilla did not make, such as another person's account, stays, and it tells you. `mirilla setup --remove` does the same on your computer. The records already written in the logs stay.
+`mirilla remove NAME USER@HOST -i KEY` takes everything out and checks that the account, the group, the folder, the program and the rule are gone. Something with the same name that Mirilla did not make, such as another person's account, stays, and it tells you. An account named `mirilla` whose home is `/var/lib/mirilla` counts as ours. `mirilla setup --remove` does the same on your computer. The records already written in the logs stay.

@@ -1376,6 +1376,21 @@ EOF
     def install_script(full):
         return runpy.run_path(os.path.join(TOOL, "mirilla"))["install_script"](full, "ssh-ed25519 AAAA", "mirilla-ca@t")
 
+    def test_add_stopped_while_making_the_account_can_be_repeated(self):  # S10
+        before = ("mkdir -p /usr/local/sbin; printf '#!/bin/sh\\nkill -TERM $PPID; exit 1\\n' > /usr/local/sbin/adduser; "
+                  "chmod 755 /usr/local/sbin/adduser; export PATH=/usr/local/sbin:$PATH; cat > /i; sh /i; "
+                  "unlink /usr/local/sbin/adduser; hash -r; sh /s/uninstall.sh; sh /i; echo again=$?")
+        done = self.box(before, self.install_script(False), "alpine")
+        self.assertTrue(done.stdout.endswith("again=0\n"), done.stdout + done.stderr)
+
+    def test_a_failed_change_to_full_keeps_basic_working(self):  # S2
+        before = ("cat > /i; sed 's/^mode=full/mode=basic/' /i > /b; sh /b; "
+                  "printf '#!/bin/sh\\nexit 1\\n' > /usr/local/sbin/visudo; chmod 755 /usr/local/sbin/visudo; "
+                  "PATH=/usr/local/sbin:$PATH sh /i; echo code=$?; ls /etc/sudoers.d/mirilla /var/lib/mirilla/full; "
+                  "id -nG mirilla")
+        done = self.box(before, self.install_script(True))
+        self.assertTrue(done.stdout.endswith("code=1\nmirilla systemd-journal\n"), done.stdout + done.stderr)
+
     def test_remove_leaves_what_is_not_ours(self):  # S10
         person = ("useradd -m mirilla; echo 'mirilla ALL=(ALL) ALL' > /etc/sudoers.d/mirilla; cat > /u; sh /u; "
                   "cat /etc/sudoers.d/mirilla")
