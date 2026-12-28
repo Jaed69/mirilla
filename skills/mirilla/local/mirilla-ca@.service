@@ -1,0 +1,27 @@
+[Unit]
+Description=Sign one short-lived SSH certificate
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/lib/mirilla/ca-sign
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+SyslogIdentifier=mirilla-ca
+LoadCredentialEncrypted=ca:/etc/mirilla/ca.cred
+DynamicUser=yes
+User=mirilla-ca
+RuntimeDirectory=mirilla-ca-%i
+RuntimeDirectoryMode=0700
+RuntimeMaxSec=20
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+LimitCORE=0

@@ -1,0 +1,15 @@
+# Security
+
+Report a problem in private: **Security → Report a vulnerability** in this repository on GitHub. Please do not open a public issue for it. This is a personal project, so there is no promised response time.
+
+Only the latest version of `main` gets fixes. After an update, run `mirilla setup` and `mirilla add` again.
+
+These count as security problems:
+
+- changing anything on a server, or running something outside the fixed list, through the `mirilla` account;
+- getting a certificate for another account, or one valid for longer than five minutes;
+- reading the key of the certificate authority without being root;
+- a question that leaves no trace in the server's log, except where the answer says so;
+- a common shape of password or token that the logs show unhidden (use an invented one in the report).
+
+What the README lists under [Limits](README.md#limits) is known.

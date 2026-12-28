@@ -1,0 +1,5 @@
+FROM archlinux:latest
+RUN pacman -Syu --noconfirm --needed openssh python sudo >/dev/null \
+    && useradd -m dev && systemctl mask systemd-udevd systemd-networkd systemd-resolved
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/lib/systemd/systemd"]

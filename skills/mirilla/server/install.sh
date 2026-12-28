@@ -1,0 +1,65 @@
+# Runs as root on the server, sent by "mirilla add". Running it again updates it.
+set -eu
+umask 022
+[ "$(id -u)" = 0 ] || { echo "mirilla: this account cannot use sudo; use an administrator" >&2; exit 3; }
+if ! command -v sudo >/dev/null || ! command -v visudo >/dev/null; then
+    echo "mirilla: the server needs sudo installed" >&2; exit 3
+fi
+for tool in logger flock; do
+    command -v "$tool" >/dev/null || { echo "mirilla: the server needs $tool, from the package util-linux" >&2; exit 3; }
+done
+home=/var/lib/mirilla
+keys=$home/.ssh/authorized_keys
+new=/usr/local/sbin/.mirilla-gate.new
+rule=
+# Nothing half made stays behind, also when a step fails.
+trap 'rm -f "$new" "$keys.new" "$rule"' EXIT
+trap 'exit 1' HUP INT TERM
+if id mirilla >/dev/null 2>&1; then
+    [ "$(getent passwd mirilla | cut -d: -f6)" = "$home" ] ||
+        { echo "mirilla: another mirilla account already exists" >&2; exit 3; }
+elif command -v useradd >/dev/null; then
+    useradd --system --user-group --no-create-home --home-dir "$home" --shell /bin/sh mirilla
+else
+    addgroup -S mirilla && adduser -S -D -H -h "$home" -s /bin/sh -G mirilla mirilla
+fi
+echo 'mirilla:*' | chpasswd -e  # no password can ever match; certificates still work
+# Everything belongs to root, so the account cannot widen its own access.
+mkdir -p "$home/.ssh" /usr/local/sbin
+chown root:root "$home" "$home/.ssh"
+chmod 755 "$home" "$home/.ssh"
+# Lock files of the queue: the account may read and lock them. One in use is never replaced.
+for n in 1 2 3 4; do
+    [ -e "$home/slot$n" ] || : > "$home/slot$n"
+    chown root:mirilla "$home/slot$n"
+    chmod 640 "$home/slot$n"
+done
+cat > "$new" <<'MIRILLA_GATE_EOF'
+@AUDIT@
+MIRILLA_GATE_EOF
+chown root:root "$new"
+chmod 755 "$new"
+mv "$new" /usr/local/sbin/mirilla-gate
+[ -d /etc/sudoers.d ] || install -d -m 750 /etc/sudoers.d
+rule=$(mktemp)
+# No arguments in the rule: the program checks its words, and sudo-rs takes no wildcards there.
+echo 'mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate' > "$rule"
+for file in /etc/sudoers /etc/sudoers.d/*; do
+    if [ "$file" != /etc/sudoers.d/mirilla ] && grep -qs '^[^#]*requiretty' "$file"; then
+        echo 'Defaults:mirilla !requiretty' >> "$rule"
+        break
+    fi
+done
+visudo -cqf "$rule"
+install -m 440 -o root -g root "$rule" /etc/sudoers.d/mirilla
+# One authority line for each computer: replace this one's, keep the others.
+cat > "$keys.new" <<'CA_EOF'
+cert-authority,restrict,principals="mirilla",command="/usr/local/sbin/mirilla-gate gate" @CA@
+CA_EOF
+if [ -f "$keys" ]; then
+    awk 'index($0, " @KEY@ ") == 0 && $NF != "@TAG@"' "$keys" >> "$keys.new"
+fi
+chmod 644 "$keys.new"
+mv "$keys.new" "$keys"
+if command -v restorecon >/dev/null; then restorecon -R "$home" /usr/local/sbin/mirilla-gate; fi
+echo "mirilla: installed"

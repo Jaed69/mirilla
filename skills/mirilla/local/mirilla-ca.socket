@@ -1,0 +1,12 @@
+[Unit]
+Description=Short-lived SSH certificates for agents
+
+[Socket]
+ListenStream=/run/mirilla-ca.sock
+SocketUser=@USER@
+SocketMode=0600
+Accept=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target

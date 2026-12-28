@@ -1,0 +1,19 @@
+#!/bin/sh
+# Certificate authority: reads "ssh-ed25519 KEY LABEL" and answers a certificate valid for five minutes.
+# It only signs for the mirilla account. systemd starts it for each request; callers never see its key.
+set -eu
+umask 077
+export LC_ALL=C
+refuse() { echo "refused: $1" >&2; exit 1; }
+IFS=' ' read -r type key label || refuse "incomplete request"
+[ "$type" = ssh-ed25519 ] || refuse "key type"
+printf '%s' "$key" | grep -Eqx 'AAAA[A-Za-z0-9+/=]{60,80}' || refuse "key"
+printf '%s' "$label" | grep -Eqx '[a-z0-9][a-z0-9.-]{0,63}' || refuse "label"
+work=$(mktemp -d "$RUNTIME_DIRECTORY/work.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+echo "$type $key" > "$work/user.pub"
+serial=$(od -An -N7 -tu8 /dev/urandom | tr -d ' ')
+# Signed straight from the credential: the key is never copied.
+ssh-keygen -q -s "$CREDENTIALS_DIRECTORY/ca" -I "mirilla:$label" -z "$serial" -n mirilla -V -1m:+5m -O clear "$work/user.pub" >&2
+cat "$work/user-cert.pub"
+echo "signed $label serial $serial" >&2

@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""mirilla: let any agent look at the user's servers by name, without keys and without being able to change them."""
+
+import argparse
+import base64
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "mirilla")
+SERVERS, KNOWN = os.path.join(CONFIG, "servers.json"), os.path.join(CONFIG, "known_hosts")
+CA_SOCKET = "/run/mirilla-ca.sock"
+CA_PUBLIC = "/etc/mirilla/ca.pub"
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR")
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
+COMMANDS = ("setup", "add", "remove", "list", "log")
+
+
+class Failed(Exception):
+    """Shown to the user as one line."""
+
+
+def read(*parts):
+    with open(os.path.join(*parts), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def write(path, text):
+    os.makedirs(CONFIG, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=CONFIG)
+    with open(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def servers():
+    try:
+        return json.loads(read(SERVERS))
+    except FileNotFoundError:
+        return {}
+
+
+def save(all_servers, name, host_keys=()):
+    write(SERVERS, json.dumps(all_servers, indent=2, sort_keys=True) + "\n")
+    known = read(KNOWN).splitlines() if os.path.exists(KNOWN) else []
+    known = [line for line in known if line.split()[0] != name] + [f"{name} {key}" for key in host_keys]
+    write(KNOWN, "".join(line + "\n" for line in known))
+
+
+def certificate(folder, label):
+    """Create a throwaway key and have the local authority sign it for five minutes."""
+    key = os.path.join(folder, "key")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", key], check=True)
+    request = " ".join(read(key + ".pub").split()[:2] + [label]).encode() + b"\n"
+    for pause in (0.25, 0.5, 1, 2, None):  # a busy authority drops the connection: ask again, for about 4 s
+        answer = b""
+        try:
+            with socket.socket(socket.AF_UNIX) as authority:
+                authority.settimeout(25)
+                authority.connect(CA_SOCKET)
+                authority.sendall(request)
+                while chunk := authority.recv(4096):
+                    answer += chunk
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise Failed(f"the certificate authority does not answer ({exc.strerror}); "
+                         "the user runs mirilla setup once") from None
+        except (BlockingIOError, BrokenPipeError, ConnectionResetError):
+            pass
+        except OSError as exc:
+            raise Failed(f"the certificate authority does not answer ({exc.strerror or exc}); "
+                         "see mirilla log") from None
+        if answer or pause is None:
+            break
+        time.sleep(pause)
+    if not answer.startswith(b"ssh-ed25519-cert-v01@openssh.com "):
+        raise Failed("the certificate authority gave no certificate; see mirilla log")
+    with open(key + "-cert.pub", "wb") as fh:
+        fh.write(answer)
+    return key
+
+
+def ask(name, words, **options):
+    server = servers().get(name)
+    if not server:
+        raise Failed(f"unknown server: {name}; mirilla list shows them")
+    label = re.sub(r"[^a-z0-9.-]", "-", f"{name}.{words[0] if words else 'help'}".lower())[:60]
+    with tempfile.TemporaryDirectory(prefix="mirilla-", dir=RUNTIME) as folder:
+        key = certificate(folder, label)
+        settings = {"BatchMode": "yes", "IdentitiesOnly": "yes", "IdentityAgent": "none",
+                    "CertificateFile": key + "-cert.pub", "UserKnownHostsFile": KNOWN,
+                    "GlobalKnownHostsFile": "/dev/null", "HostKeyAlias": name, "StrictHostKeyChecking": "yes",
+                    "UpdateHostKeys": "no", "PreferredAuthentications": "publickey", "ConnectTimeout": "10",
+                    "ServerAliveInterval": "15", "LogLevel": "ERROR"}
+        return subprocess.run(["ssh", "-F", "none", "-T", "-i", key, "-p", str(server["port"])]
+                              + [f"-o{option}={value}" for option, value in settings.items()]
+                              + [f"mirilla@{server['host']}", "--", *(words or ["help"])],
+                              stdin=subprocess.DEVNULL, **options)
+
+
+class Administrator:
+    """The user's own SSH access, used only while he adds or removes a server."""
+
+    def __init__(self, args, folder):
+        self.options = ["-p", str(args.port)] if args.port else []
+        if args.identity:
+            self.options += ["-i", os.path.abspath(os.path.expanduser(args.identity)), "-o", "IdentitiesOnly=yes"]
+        self.target = args.target
+        # One connection for every step, so a passphrase is typed once.
+        self.shared = ["-o", "ControlMaster=auto", "-o", f"ControlPath={folder}/%C", "-o", "ControlPersist=60"]
+
+    def command(self, *before):
+        return ["ssh", *self.shared, *self.options, *before, self.target]
+
+    def address(self):
+        lines = subprocess.run(["ssh", "-G", *self.options, self.target], check=True, capture_output=True,
+                               text=True).stdout.splitlines()
+        found = dict(line.split(" ", 1) for line in lines if " " in line)
+        return {"host": found["hostname"], "port": int(found["port"])}
+
+    def root(self, script):
+        packed = base64.b64encode(script.encode()).decode()
+        # From a file, because sudo logs every word of its command line.
+        remote = ('f=$(mktemp) || exit 1; trap \'rm -f "$f"\' EXIT; trap "exit 1" HUP INT TERM; '
+                  f'echo {packed} | base64 -d > "$f" || exit 1; '
+                  'if [ "$(id -u)" = 0 ]; then sh "$f"; else sudo sh "$f"; fi')
+        if subprocess.run([*self.command(*(["-t"] if sys.stdin.isatty() else [])), remote]).returncode:
+            raise Failed("the server did not accept the change; see the message above")
+
+    def host_keys(self):
+        """Read over the connection the user already trusts, so the server's identity is fixed from the start."""
+        text = subprocess.run([*self.command(), "cat /etc/ssh/ssh_host_*_key.pub"], check=True, capture_output=True,
+                              text=True).stdout
+        return [" ".join(line.split()[:2]) for line in text.splitlines()]
+
+    def close(self):
+        subprocess.run(self.command("-O", "exit"), capture_output=True)
+
+
+def as_administrator(args, script):
+    if args.target.startswith("-"):
+        raise Failed("the server is USER@HOST")
+    with tempfile.TemporaryDirectory(prefix="as-", dir=RUNTIME) as folder:
+        admin = Administrator(args, folder)
+        address, known = admin.address(), servers().get(args.name)
+        if known and known != address:  # before anything touches a server
+            raise Failed(f"{args.name} is {known['host']}:{known['port']}, not {address['host']}:{address['port']}; "
+                         f"use another name, or take it out of {SERVERS} if it moved")
+        try:
+            admin.root(script)
+            return address, admin.host_keys()
+        finally:
+            admin.close()
+
+
+def cmd_setup(args):
+    if subprocess.run(["sudo", "sh", os.path.join(HERE, "local", "setup.sh")]).returncode:
+        raise Failed("this computer was not prepared; see the message above")
+    with tempfile.TemporaryDirectory(prefix="mirilla-", dir=RUNTIME) as folder:
+        certificate(folder, "setup")
+    print("this computer is ready; next: mirilla add NAME USER@HOST -i KEY")
+    return 0
+
+
+def verdict(outside, check):
+    """What is wrong after an add: a command outside the list must be refused and the sudo rule must work."""
+    if outside.returncode == 255 or (outside.returncode == 2 and "busy; try again" in outside.stderr):
+        return "installed, but the last check got no answer; run add again: " + outside.stderr.strip()
+    if outside.returncode != 2 or outside.stdout or "not allowed" not in outside.stderr:
+        return "DANGER: it did not refuse a command outside the list; take the access out with mirilla remove"
+    if check.returncode == 1:  # sudo's own failure
+        return "installed, but sudo ignores its rule; look for a missing includedir line in /etc/sudoers"
+    if check.returncode:
+        return "installed, but the last check got no answer; run add again: " + check.stderr.strip()
+    return ""
+
+
+def cmd_add(args):
+    if not NAME.fullmatch(args.name) or args.name in COMMANDS:
+        raise Failed("the name uses lowercase letters, numbers and dashes")
+    try:
+        authority = " ".join(read(CA_PUBLIC).split()[:2])
+    except FileNotFoundError:
+        raise Failed("run mirilla setup first") from None
+    # The server keeps one line per computer, told apart by this name.
+    tag = "mirilla-ca@" + re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname())
+    script = read(HERE, "server", "install.sh")
+    for mark, value in (("@CA@", f"{authority} {tag}"), ("@KEY@", authority), ("@TAG@", tag),
+                        ("@AUDIT@", read(HERE, "server", "mirilla-gate").rstrip("\n"))):
+        script = script.replace(mark, value)
+    address, keys = as_administrator(args, script)
+    save({**servers(), args.name: address}, args.name, keys)
+    if ask(args.name, ["status"]).returncode == 255:  # ssh's own failure; a part of the answer may fail alone
+        raise Failed("installed, but the server refuses the certificate; look for AllowUsers, AllowGroups or "
+                     "AuthorizedKeysFile in its SSH settings")
+    problem = verdict(*(ask(args.name, [word], capture_output=True, text=True) for word in ("id", "check")))
+    if problem:
+        raise Failed(problem)
+    print(f"\n{args.name} is ready: mirilla {args.name} help")
+    return 0
+
+
+def cmd_remove(args):
+    # Also for a name that is not registered: an add may have failed halfway.
+    as_administrator(args, read(HERE, "server", "uninstall.sh"))
+    everyone = servers()
+    everyone.pop(args.name, None)
+    save(everyone, args.name)
+    return 0
+
+
+def cmd_list(args):
+    for name, server in sorted(servers().items()):
+        print(name, f"{server['host']}:{server['port']}", sep="\t")
+    return 0
+
+
+def cmd_log(args):
+    # By unit, which only systemd sets: failures show, and no program can write entries here with logger.
+    return subprocess.run(["journalctl", "--no-pager", "-u", "mirilla-ca@*", "-n", "100", "-o", "short-iso"]).returncode
+
+
+def main(argv):
+    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        name, *words = argv
+        # The server holds the real limit; this only explains it before connecting.
+        if not all(re.fullmatch(r"[A-Za-z0-9_.@:-]+", word) for word in words):
+            raise Failed("only plain words; filter the output here, e.g. mirilla NAME logs X | grep Y")
+        return ask(name, words).returncode
+    parser = argparse.ArgumentParser(
+        prog="mirilla", description="Look at your servers by name, without keys and without changing them.",
+        epilog="mirilla NAME help shows what a server answers, e.g. mirilla NAME status")
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
+    sub.add_parser("list", help="the servers").set_defaults(func=cmd_list)
+    sub.add_parser("log", help="certificates given lately").set_defaults(func=cmd_log)
+    sub.add_parser("setup", help="[user] prepare this computer, once").set_defaults(func=cmd_setup)
+    for command, func, text in (("add", cmd_add, "[user] add or update a server, with your administrator access"),
+                                ("remove", cmd_remove, "[user] take the agents' access out of a server")):
+        p = sub.add_parser(command, help=text)
+        p.add_argument("name")
+        p.add_argument("target", metavar="USER@HOST", help="or a name from your SSH settings")
+        p.add_argument("-i", dest="identity", metavar="KEY")
+        p.add_argument("-p", dest="port", type=int)
+        p.set_defaults(func=func)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Failed as exc:
+        sys.exit(f"mirilla: {exc}")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"mirilla: {exc}")
+    except KeyboardInterrupt:
+        sys.exit("mirilla: interrupted")

@@ -1,0 +1,21 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["ubuntu:24.04", "ubuntu:26.04", "debian:13"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -s sh -e SC1091,SC2016 server/* local/ca-sign local/setup.sh install.sh
+      - run: python3 -m unittest discover -s tests
+        env:
+          MIRILLA_TEST_SYSTEM: ${{ matrix.system }}

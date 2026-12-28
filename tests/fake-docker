@@ -1,0 +1,18 @@
+#!/bin/sh
+# Only root reaches it, like the real Docker socket.
+[ "$(id -u)" = 0 ] || { echo "permission denied" >&2; exit 1; }
+echo "docker $*"
+for box; do :; done  # the last word names the container, which picks how this behaves
+case $1 in
+    stats) [ ! -e /etc/docker-broken ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; } ;;
+    logs)
+        case $box in
+            fail) echo "Error: No such container: fail" >&2; exit 1 ;;
+            big) yes aaaaaaaaaaaaaaaa | head -c 1500000 ;;
+            nap) exec sleep 4 ;;
+            slow) exec sleep 20 ;;
+            stubborn) trap '' TERM; exec sleep 20 ;;
+            *) cat /usr/local/share/secrets.log
+               printf '\033[36mpassword \033[0m=hunter2\n' ;;  # coloured
+        esac ;;
+esac

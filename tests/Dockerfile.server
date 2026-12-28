@@ -1,0 +1,12 @@
+ARG SYSTEM=ubuntu:24.04
+FROM $SYSTEM
+RUN apt-get update -qq && apt-get install -qqy --no-install-recommends \
+        systemd systemd-sysv dbus openssh-server sudo iproute2 procps openssl nftables >/dev/null \
+    && useradd -m -s /bin/bash admin && echo 'admin ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/admin \
+    && install -d -m 700 -o admin -g admin /home/admin/.ssh \
+    && ssh-keygen -A && systemctl enable ssh.service
+# Stands in for Docker, with a password where real ones usually sit.
+COPY fake-docker /usr/local/bin/docker
+COPY secrets.log /usr/local/share/secrets.log
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/lib/systemd/systemd"]
