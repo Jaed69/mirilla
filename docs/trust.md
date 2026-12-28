@@ -41,9 +41,9 @@ A copy of the tool in `/usr/local/lib/mirilla`, the command `/usr/local/bin/miri
 - **Programs running as you.** Any of them can ask the same read-only questions. One that changes your `PATH` or your SSH settings could also interfere while you run `add` with your administrator key.
 - **The `docker` group.** If your user is in it, any of your programs is root on your computer and could copy the authority. The copy would still only get the read-only questions.
 - **Your administrator keys** are not protected by this. Give them a passphrase, or keep them out of the reach of agents.
-- **An open connection** can outlive its certificate until it closes.
+- **An open connection** can outlive its certificate until it closes; the five minutes limit new ones. `mirilla remove` cuts the open ones.
 - **A new computer or motherboard** loses the authority: run `setup` and `add` again. `setup` keeps one it can no longer open as `/etc/mirilla/ca.cred.old`.
 
 ## Leaving
 
-`mirilla remove NAME USER@HOST -i KEY` takes everything out and checks that the account, the group, the folder, the program and the rule are gone. `mirilla setup --remove` does the same on your computer. The records already written in the logs stay.
+`mirilla remove NAME USER@HOST -i KEY` takes everything out and checks that the account, the group, the folder, the program and the rule are gone. Something with the same name that Mirilla did not make, such as another person's account, stays, and it tells you. `mirilla setup --remove` does the same on your computer. The records already written in the logs stay.
