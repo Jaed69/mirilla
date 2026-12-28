@@ -196,9 +196,10 @@ def tools():
         "may hold customer data: quote only what is needed.\n\n" + questions())
     return [
         {"name": "list_servers", "description": "The servers that can be asked, by name.",
-         "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
+         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+         "annotations": {"readOnlyHint": True}},
         {"name": "look", "description": described, "annotations": {"readOnlyHint": True}, "inputSchema": {
-            "type": "object", "required": ["servers", "question"], "properties": {
+            "type": "object", "required": ["servers", "question"], "additionalProperties": False, "properties": {
                 "servers": {**words, "minItems": 1, "description": "names from list_servers, or [\"all\"]"},
                 "question": {"type": "string"}, "words": words}}}]
 
@@ -215,6 +216,8 @@ def call_tool(params):
     name, arguments = params.get("name"), params.get("arguments", {})
     if name not in ("list_servers", "look") or not isinstance(arguments, dict):
         raise Rejected(-32602, "the tools are list_servers and look, with their arguments as an object")
+    if set(arguments) - ({"servers", "question", "words"} if name == "look" else set()):
+        raise Rejected(-32602, "unknown argument: look takes servers, question and words; list_servers takes none")
     try:
         if name == "list_servers":
             return tool_result(listing() or "there are no servers yet\n", False)
@@ -266,6 +269,9 @@ def reply(line):
             raise Rejected(-32600, "not a request")
         if "id" not in message:
             return None  # a notification
+        # Only these: anything else, nested deep enough, could not even be written back.
+        if not (message["id"] is None or type(message["id"]) in (str, int)):
+            raise Rejected(-32600, "the id is a string, a whole number or null")
         number = message["id"]
         return {"jsonrpc": "2.0", "id": number, "result": handle(message["method"], message.get("params", {}))}
     except Rejected as exc:
@@ -349,7 +355,7 @@ def demo(box):
     print(done_well(inside(box, "sh", read(HERE, "server", "uninstall.sh")), "remove"), end="")
 
 
-STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STOPS = (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP)  # the ways to ask it to stop
 
 
 def stop(number, frame):

@@ -12,7 +12,26 @@ units=/etc/systemd/system
 work=
 cleanup() {
     if [ -n "$work" ]; then rm -rf "$work"; fi
+    # Stopped between the two steps of the swap: the previous copy goes back.
+    [ -d "$lib" ] || [ ! -d "$lib.old" ] || mv "$lib.old" "$lib"
     rm -rf "$lib.new" "$etc/ca.cred.new"
+}
+# The copy is made from files a program of the user can edit: only plain files in plain folders are taken, so
+# a link cannot put a file that only root may read into a copy that everyone reads.
+plain() {
+    if [ -L "$2" ] || ! test "$1" "$2"; then
+        echo "mirilla: $2 is a link or not a plain file; setup copies neither" >&2
+        exit 3
+    fi
+}
+# copy MODE FILE...  cp -P copies a link as a link, so one that appears after the first look is seen too.
+copy() {
+    mode=$1; shift
+    for file; do
+        cp -P "$src/$file" "$lib.new/$file"
+        plain -f "$lib.new/$file"
+        chmod "$mode" "$lib.new/$file"
+    done
 }
 
 ours() { [ -L "$bin" ] && [ "$(readlink "$bin")" = "$lib/mirilla" ]; }
@@ -56,6 +75,12 @@ if { [ -e "$bin" ] || [ -L "$bin" ]; } && ! ours; then
     echo "mirilla: $bin is not ours; move it away and run setup again" >&2
     exit 3
 fi
+src=$(cd "$here/.." && pwd -P)
+programs='mirilla local/ca-sign server/mirilla-gate'
+texts='SKILL.md local/setup.sh local/mirilla-ca.socket local/mirilla-ca@.service server/install.sh server/uninstall.sh'
+plain -d "$src/local"
+plain -d "$src/server"
+for file in $programs $texts; do plain -f "$src/$file"; done
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 # The copy that add and remove run from: programs of the user cannot change it. It is made apart and then
@@ -63,13 +88,10 @@ trap 'exit 1' HUP INT TERM
 [ -d "$lib" ] || [ ! -d "$lib.old" ] || mv "$lib.old" "$lib"
 rm -rf "$lib.new" "$lib.old"
 install -d -m 755 "$lib.new" "$lib.new/local" "$lib.new/server"
-for file in mirilla local/ca-sign server/mirilla-gate; do
-    install -m 755 "$here/../$file" "$lib.new/$file"
-done
-for file in SKILL.md local/setup.sh local/mirilla-ca.socket local/mirilla-ca@.service server/install.sh \
-    server/uninstall.sh; do
-    install -m 644 "$here/../$file" "$lib.new/$file"
-done
+# shellcheck disable=SC2086 # lists of our own names, split on purpose
+copy 755 $programs
+# shellcheck disable=SC2086
+copy 644 $texts
 mkdir -p "$etc" /usr/local/bin
 # A replaced board or a reset chip leaves an authority that can no longer be opened.
 lost=
@@ -94,6 +116,8 @@ sed "s/@USER@/$user/" "$lib/local/mirilla-ca.socket" > "$units/mirilla-ca.socket
 install -m 644 "$lib/local/mirilla-ca@.service" "$units/mirilla-ca@.service"
 systemctl daemon-reload
 systemctl enable mirilla-ca.socket
+# Several setups in a row would reach systemd's limit of starts and leave the authority down.
+systemctl reset-failed mirilla-ca.socket 2>/dev/null || true
 systemctl restart mirilla-ca.socket
 case " $(id -nG "$user") " in
     *" docker "*) echo "mirilla: warning: $user is in the docker group: any program of that user is root on this" \

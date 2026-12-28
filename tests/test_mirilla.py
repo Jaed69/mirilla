@@ -125,7 +125,9 @@ print(busy[1], code)
 """
 SHOWN = ("GET /health 200", '"user": "ana"', '"status":500', '"path":"/pay"', "page=3",
          "task-runner-production-one finished", "PWD=/home/x", "after the key block", "after a forged header",
-         '{"password":[hidden],"path":"/pay"}')
+         '{"password":[hidden],"path":"/pay"}', "accents: año, café, 10 € 🙂 ¿qué? ¢°\ttab", " and 2J and  done")
+# What a terminal obeys: every control character but tab and newline, DEL, and the C1 codes.
+CONTROLS = r"[\x00-\x08\x0b-\x1f\x7f-\x9f]"
 
 
 def docker(*args, check=True, **options):
@@ -161,6 +163,8 @@ class Mirilla(unittest.TestCase):
     def setUpClass(cls):
         clean()
         cls.addClassCleanup(clean)
+        if docker("image", "inspect", "alpine", check=False).returncode:
+            docker("pull", "-q", "alpine")  # or the first docker run announces the download on stderr
         docker("network", "create", NET)
         for box, kind, alias in ((PC, "pc", "pc"), (SERVER, "server", "server")):
             docker("build", "-q", "--build-arg", "SYSTEM=" + SYSTEM, "-t", box, "-f", os.path.join(HERE, "Dockerfile." + kind), HERE)
@@ -198,7 +202,8 @@ class Mirilla(unittest.TestCase):
         self.addCleanup(root, box, f"rm -f /usr/local/sbin/{name}")
 
     def assert_hidden(self, out):
-        self.assertEqual([line for line in out.splitlines() if "hunter2" in line], [])
+        self.assertEqual([line for line in out.split("\n") if re.search("hunter2|kiwi|mango", line)], [])
+        self.assertEqual(re.findall(CONTROLS, out), [])
         for text in SHOWN:
             self.assertIn(text, out)
 
@@ -374,6 +379,135 @@ esac""")
             self.assertNotIn(text, out)
         self.assertEqual([line for line in lines if line.startswith("fake")], [])
 
+    def test_deleted_files_ends_on_a_busy_server(self):  # S4
+        docker("exec", "-d", SERVER, "bash", "-c", "mkdir /var/tmp/h; cd /var/tmp/h; ulimit -n 40100; "
+               "for i in $(seq 40000); do exec {f}>>d$i; done; find . -name 'd*' -delete; touch /var/tmp/held; "
+               "while :; do read -t 1000 x <> <(:); done")
+        self.addCleanup(root, SERVER, "pkill -f '^bash -c mkdir /var/tmp/h'; rm -rf /var/tmp/h /var/tmp/held",
+                        check=False)
+        for _ in range(300):
+            if root(SERVER, "test -e /var/tmp/held", check=False).returncode == 0:
+                break
+            time.sleep(0.2)
+        root(SERVER, "test -e /var/tmp/held")
+        started = time.monotonic()
+        done = agent("box", "deleted-files")
+        self.assertLess(time.monotonic() - started, 35)
+        self.assertRegex(done.stdout, r"(?m)^total: [\d.]+ MB in \d+ files$", done.stderr)
+
+    def test_deleted_files_says_when_it_cut(self):  # S4
+        docker("exec", "-d", SERVER, "bash", "-c", "head -c 1048576 /dev/zero > /var/tmp/kept; exec 3</var/tmp/kept; "
+               "rm /var/tmp/kept; exec /bin/sleep 300")
+        self.addCleanup(root, SERVER, "pkill -f '^/bin/sleep 300'", check=False)
+        time.sleep(0.5)
+        # Each search answers and then does not end.
+        self.shim(SERVER, "find", '/usr/bin/find "$@"; case "$*" in */proc/*) exec sleep 60 ;; esac')
+        started = time.monotonic()
+        done = agent("box", "deleted-files")
+        self.assertLess(time.monotonic() - started, 28)
+        self.assertEqual((done.returncode, done.stderr), (
+            1, "mirilla-gate: deleted-files was cut at its time limit; the answer is not complete\n"), done.stdout)
+        self.assertRegex(done.stdout, r"(?m)^ *1\.0 MB +\d+ +sleep +/var/tmp/kept$")
+
+    def test_names_of_files_and_programs_carry_no_terminal_sequences(self):  # S4
+        docker("exec", "-d", SERVER, "bash", "-c", r"""a=$(printf '/var/tmp/e\033]0;t\007\302\2332J\taño'); echo x > "$a"; """
+               r"""exec 3<"$a"; rm "$a"; printf 'n\033[2J\tn' > /proc/$$/comm; while :; do read -t 1000 x <> <(:); done""")
+        self.addCleanup(root, SERVER, "pkill -f '^bash -c a=[$]'", check=False)
+        time.sleep(1)
+        out = self.ok("deleted-files")
+        self.assertRegex(out, r"(?m)^.*/var/tmp/e\]0;t2J año")
+        self.assertEqual(re.findall(CONTROLS, out), [])
+
+    def test_what_the_gate_says_itself_carries_no_terminal_sequences(self):  # S4
+        evil = r"""e=$(printf 'x\033]0;y\007\302\233z'); """
+        run = "sh /s/mirilla-gate run"
+        for words, said in (("service", "not a valid name"), ("cert", "not a valid domain"),
+                            ("web", "not a valid domain"), ("logs ssh", "unknown option"), ("", "not allowed")):
+            with self.subTest(said):
+                extra = ' 1' if said == "unknown option" else ""
+                done = self.box(f'{evil}{run} {words} "$e"{extra}')
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn(said, done.stderr)
+                self.assertEqual(re.findall(CONTROLS, done.stderr), [])
+        done = self.box(f"{evil}mkdir -p /etc/cron.d; echo '0 1 * * * root true' > /etc/cron.d/\"$e\"; "
+                        f"chmod 600 /etc/cron.d/x*; runuser -u nobody -- {run} schedule")
+        self.assertIn("/etc/cron.d/x]0;yz: not read (needs full mode)\n", done.stdout, done.stderr)
+        self.assertEqual(re.findall(CONTROLS, done.stdout), [])
+
+    def test_answers_carry_no_terminal_sequences(self):  # S4
+        root(SERVER, r"""a=$(printf '/mnt/m\033]52;c;aGk=\007\302\2332J'); touch "$a"; mount --bind /etc/hosts "$a" """)
+        self.addCleanup(root, SERVER, "umount /mnt/m*; rm /mnt/m*")
+        out = self.ok("mounts")
+        self.assertIn("/mnt/m", out)
+        self.assertEqual(re.findall(CONTROLS, out), [])
+
+    def test_a_hostile_log_line_cannot_stall_the_filter(self):  # S4
+        many = "head -c {} /dev/zero | tr '\\0' '\\{}'; "
+        self.shim(SERVER, "docker", many.format(200000, "302") + many.format(200000, "200") + "echo; "
+                  + many.format(300000, "302") + "printf 'x\\007\\n'; "  # a run that no code ends
+                  "printf 'password=x'; i=0; while [ $i -lt 2000 ]; do printf '\\007abcdefgh'; i=$((i+1)); done; echo end")
+        started = time.monotonic()
+        # In JSON, which replaces the bytes of that line that are no text at all.
+        out = json.loads(agent("--json", "box", "container-logs", "web").stdout)[0]["output"]
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(re.findall(CONTROLS, out), [])
+        self.assertIn("password=[hidden]", out)
+
+    def test_schedule_looks_each_user_up_once(self):  # S4
+        self.put(SERVER, "/etc/cron.d/many", "0 1 * * * root true\n" * 200 + "0 1 * * * nosuch x\n" * 50)
+        self.put(SERVER, "/etc/cron.d/more", "0 2 * * * root true\n0 2 * * * nosuch x\n")
+        self.shim(SERVER, "id", '[ "$(/usr/bin/id -u)" != 0 ] || echo "$*" >> /tmp/id-calls; exec /usr/bin/id "$@"')
+        root(SERVER, "rm -f /tmp/id-calls")
+        out = self.ok("schedule")
+        self.assertEqual(out.count("/etc/cron.d/many: 0 1 * * * root true\n"), 200)
+        self.assertEqual(out.count("/etc/cron.d/many: a line not understood\n"), 50)
+        self.assertIn("/etc/cron.d/more: 0 2 * * * root true\n", out)
+        calls = root(SERVER, "cat /tmp/id-calls").stdout.splitlines()
+        self.assertEqual([calls.count("-u -- root"), calls.count("-u -- nosuch")], [1, 1], calls)
+
+    def test_setup_stopped_in_the_swap_keeps_a_copy(self):  # S2
+        self.addCleanup(root, PC, SETUP)  # runs after the stand-in for mv is gone
+        self.shim(PC, "mv", '/usr/bin/mv "$@"; r=$?; case "$*" in *.old) kill -TERM $PPID ;; esac; exit $r')
+        self.assertNotEqual(root(PC, SETUP, check=False).returncode, 0)
+        self.ok("check")
+
+    def test_setup_copies_no_links(self):  # S2
+        root(PC, "echo hunter2 > /root/canary; chmod 600 /root/canary")
+        dev("sh", "-c", "cp -r /opt/mirilla /home/dev/linked; ln -sf /root/canary /home/dev/linked/SKILL.md")
+        self.addCleanup(root, PC, "rm -rf /root/canary /home/dev/linked; " + SETUP)
+        root(PC, SETUP.replace("/opt/mirilla", "/home/dev/linked"), check=False)
+        self.assertNotIn("hunter2", dev("cat", LIB + "/SKILL.md").stdout)
+        # Nor a folder that is a link, nor what is not a file; and nothing is changed.
+        for change in ("mv server away; ln -s away server", "mv local away; ln -s away local",
+                       "rm SKILL.md; mkfifo SKILL.md"):
+            with self.subTest(change):
+                dev("sh", "-c", f"rm -rf /home/dev/linked; cp -r /opt/mirilla /home/dev/linked; cd /home/dev/linked; "
+                                f"{change}; echo '# changed' >> mirilla")
+                done = root(PC, "timeout 20 env " + SETUP.replace("/opt/mirilla", "/home/dev/linked"), check=False)
+                self.assertEqual(done.returncode, 3, done.stderr)
+                self.assertIn("is a link or not a plain file", done.stderr)
+                self.assertNotIn("# changed", root(PC, f"tail -1 {LIB}/mirilla").stdout)
+
+    def test_mcp_refuses_strange_ids_and_arguments(self):  # S3
+        def mcp(*lines):
+            done = docker("exec", "-i", "-u", "dev", "-e", "HOME=/home/dev", PC, "mirilla", "mcp",
+                          input="\n".join(lines) + "\n")
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            return [(reply["id"], reply.get("error", {}).get("code")) for reply in map(json.loads, done.stdout.splitlines())]
+
+        def call(number, name, **arguments):
+            return json.dumps({"id": number, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+
+        self.assertEqual(mcp('{"id":[[1]],"method":"ping"}',
+                             call(2, "look", servers=["box"], question="check", lines=10)),
+                         [(None, -32600), (2, -32602)])
+        deep = "[" * 100000 + "]" * 100000
+        ids = ['{"a":1}', "true", "1.5", "[" * 900 + "]" * 900]
+        self.assertEqual(mcp(*(f'{{"id":{number},"method":"ping"}}' for number in ids), deep,
+                             '{"id":1,"method":"ping","params":{"a":' + deep + '}}', call(3, "list_servers", all=True),
+                             '{"id":"a","method":"ping"}', '{"id":null,"method":"ping"}', '{"id":0,"method":"ping"}'),
+                         [(None, -32600)] * 4 + [(None, -32700)] * 2 + [(3, -32602), ("a", None), (None, None), (0, None)])
+
     def test_mounts_never_show_devices_or_options(self):
         self.mounted("/mnt/ro", "ro")
         self.fstab("# hunter2\n"
@@ -475,6 +609,16 @@ esac""")
                 "exec 3</root/big; rm /root/big; sh /s/mirilla-gate run deleted-files")
         done = docker("run", "--rm", "-v", os.path.join(TOOL, "server") + ":/s:ro", "alpine", "sh", "-c", held)
         self.assertRegex(done.stdout, r"(?m)^ *2\.0 MB +\d+ +\S+ +/root/big( \(and \d+ more\))?\ntotal: 2\.0 MB in 1 files$")
+        # Without GNU's find the names are read one by one, so of very many files only the largest are looked at.
+        many = ("mkdir -p /var/lib/mirilla /t; : > /var/lib/mirilla/full; cd /t; for i in $(seq 600); do echo x > f$i; "
+                "sleep 100 <f$i & done; head -c 1048576 /dev/zero > big; sleep 100 <big & sleep 1; rm f* big; "
+                "sh /s/mirilla-gate run deleted-files")
+        done = docker("run", "--rm", "-v", os.path.join(TOOL, "server") + ":/s:ro", "alpine", "sh", "-c", many,
+                      check=False)
+        self.assertEqual((done.returncode, done.stderr), (
+            1, "mirilla-gate: deleted-files looked only at the 500 largest of 601 files; the answer is not complete\n"))
+        self.assertRegex(done.stdout.split("\n")[1], r"^ *1\.0 MB +\d+ +sleep +/t/big$")
+        self.assertRegex(done.stdout, r"(?m)^total: 1\.0 MB in 500 files$")
 
     def test_hides_secrets_in_logs(self):
         out = self.ok("container-logs", "web", "--lines", "5", "--since", "1h")
@@ -502,8 +646,6 @@ esac""")
         self.assertIn("sudo ignores", verdict(refused, done(1)))
 
     def test_works_with_busybox(self):
-        if docker("image", "inspect", "alpine", check=False).returncode:
-            docker("pull", "-q", "alpine")  # or docker run announces the download on stderr
         def busybox(*words, shim=False):
             script = ("mkdir -p /usr/local/sbin /var/lib/mirilla; : > /var/lib/mirilla/full; "
                       "cp /t/fake-docker /usr/local/bin/docker; cp /t/secrets.log /usr/local/share/; ")
@@ -1198,7 +1340,7 @@ EOF
         self.assertEqual(self.demo_boxes(), [])
 
     def test_demo_leaves_no_container_when_stopped(self):
-        for number in (signal.SIGINT, signal.SIGTERM):
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGQUIT):
             with self.subTest(number):
                 _, run = self.demo()
                 self.addCleanup(run.kill)
@@ -1224,6 +1366,64 @@ EOF
             self.assertEqual((run.returncode, out), (1, ""), err)
             self.assertIn("mirilla: the demo needs Docker", err)
             self.assertIn(text, err)
+
+    def box(self, before, script="", image=SERVER):
+        """Run shell in a new server that is thrown away, with a script on stdin and the server's scripts in /s."""
+        return docker("run", "--rm", "-i", "--network", "none", "-v", os.path.join(TOOL, "server") + ":/s:ro", image,
+                      "sh", "-c", before, input=script, check=False)
+
+    @staticmethod
+    def install_script(full):
+        return runpy.run_path(os.path.join(TOOL, "mirilla"))["install_script"](full, "ssh-ed25519 AAAA", "mirilla-ca@t")
+
+    def test_remove_leaves_what_is_not_ours(self):  # S10
+        person = ("useradd -m mirilla; echo 'mirilla ALL=(ALL) ALL' > /etc/sudoers.d/mirilla; cat > /u; sh /u; "
+                  "cat /etc/sudoers.d/mirilla")
+        group = "useradd ana; groupadd mirilla; usermod -aG mirilla ana; cat > /u; sh /u; id -nG ana"
+        rule = "echo 'ana ALL=(ALL) ALL' > /etc/sudoers.d/mirilla; cat > /u; sh /u; cat /etc/sudoers.d/mirilla"
+        mixed = (f"printf '%s\\n' '{RULE.strip()}' 'ana ALL=(ALL) ALL' > /etc/sudoers.d/mirilla; cat > /u; sh /u; "
+                 "cat /etc/sudoers.d/mirilla")
+        folder = ("useradd -m mirilla; mkdir /var/lib/mirilla; echo one > /var/lib/mirilla/full; "
+                  "echo two > /var/lib/mirilla/slot1; chown -R mirilla /var/lib/mirilla; cat > /u; sh /u; "
+                  "id -u mirilla >/dev/null && cat /var/lib/mirilla/full /var/lib/mirilla/slot1")
+        with open(os.path.join(TOOL, "server", "uninstall.sh"), encoding="utf-8") as fh:
+            script = fh.read()
+        for before, kept, named in ((person, "mirilla ALL=(ALL) ALL\n", "/etc/sudoers.d/mirilla"),
+                                    (group, "ana mirilla\n", "the group mirilla"),
+                                    (rule, "ana ALL=(ALL) ALL\n", "/etc/sudoers.d/mirilla"),
+                                    (mixed, RULE + "ana ALL=(ALL) ALL\n", "/etc/sudoers.d/mirilla"),
+                                    (folder, "one\ntwo\n", "/var/lib/mirilla")):
+            with self.subTest(before):
+                done = self.box(before, script)
+                self.assertTrue(done.stdout.endswith(kept), done.stdout + done.stderr)
+                self.assertIn(f"mirilla: left alone, not mirilla's to remove: {named}\n", done.stderr)
+                self.assertIn("mirilla: removed; checked that nothing of mirilla is left\n", done.stdout)
+
+    def test_add_stops_before_changing_what_is_not_ours(self):  # S8
+        state = ("state() { find /etc/passwd /etc/group /etc/shadow /etc/sudoers.d /var/lib/mirilla /usr/local/sbin "
+                 "-exec stat -c '%n %U %G %a %y' {} + 2>/dev/null; }; ")
+        cases = (("useradd -m mirilla", "another mirilla account already exists"),
+                 ("useradd ana; groupadd mirilla; usermod -aG mirilla ana", "a group named mirilla already exists"),
+                 ("echo 'ana ALL=(ALL) ALL' > /etc/sudoers.d/mirilla", "/etc/sudoers.d/mirilla holds another rule"),
+                 ("mkdir /var/lib/mirilla; echo x > /var/lib/mirilla/data", "/var/lib/mirilla already holds something else"))
+        for full in (False, True):
+            script = self.install_script(full)
+            for before, said in cases:
+                with self.subTest((full, said)):
+                    done = self.box(f"{state}{before}; cat > /i; state > /before; sh /i; echo exit=$?; state > /after; "
+                                    "diff /before /after && echo unchanged", script)
+                    self.assertEqual(done.stdout, "exit=3\nunchanged\n", done.stderr)
+                    self.assertEqual(done.stderr, f"mirilla: {said}; nothing was changed\n")
+
+    def test_remove_keeps_our_group_while_others_are_in_it(self):  # S10
+        for image, add_user in ((SERVER, "useradd ana; usermod -aG mirilla ana"),
+                                ("alpine", "adduser -D ana; addgroup ana mirilla")):
+            with self.subTest(image):
+                done = self.box(f"cat > /i; sh /i >/dev/null; {add_user}; sh /s/uninstall.sh; echo exit=$?; "
+                                "id mirilla; id -nG ana; ls -d /var/lib/mirilla; sh /i; echo again=$?",
+                                self.install_script(False), image)
+                self.assertRegex(done.stdout, r"^exit=4\nana mirilla\nagain=3\n$")
+                self.assertIn("mirilla: still there: the group mirilla, which others are in: ana\n", done.stderr)
 
     def test_names_that_are_words_of_mirilla(self):
         for name in ("all", "mcp", "demo", "add", "remove", "setup", "list", "log"):

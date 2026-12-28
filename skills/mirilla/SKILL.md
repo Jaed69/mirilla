@@ -83,5 +83,8 @@ mirilla setup --remove                         # take mirilla out of this comput
 | `answers only what needs no administrator rights` | The server is in basic mode; only the owner can change it, with `add --full` |
 | `this copy differs from the installed one` | The installed copy ran; to update it the user runs the `setup` command the message gives |
 | `something is left on the server`, `still there: ...` | A removal is not complete; show the user the list |
+| `left alone, not mirilla's to remove` | Somebody else's account, group, folder or `sudo` rule uses that name; it stays. Tell the user |
+| `...; nothing was changed` | `add` found something of that name that is not mirilla's; the user decides what to do with it |
+| `deleted-files was cut`, `looked only at the 500 largest` | Very many files: the list and the total are not complete |
 | `logger is not on this server`, `flock is not on this server` | It answers nothing without them; the user installs `util-linux` there |
 | `this question could not be logged` | The answer is good, but the server's log is not working; tell the user |

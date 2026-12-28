@@ -11,19 +11,41 @@ for tool in logger flock; do
     command -v "$tool" >/dev/null || { echo "mirilla: the server needs $tool, from the package util-linux" >&2; exit 3; }
 done
 home=/var/lib/mirilla
+sudoers=/etc/sudoers.d/mirilla
 keys=$home/.ssh/authorized_keys
 new=/usr/local/sbin/.mirilla-gate.new
 rule=
+# Ours: a file that holds nothing but the lines "mirilla add --full" writes, the program's rule among them.
+our_rule() {
+    [ -f "$sudoers" ] && [ ! -L "$sudoers" ] &&
+        grep -qxF 'mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate' "$sudoers" &&
+        ! grep -qvxE 'mirilla ALL=\(root\) NOPASSWD: /usr/local/sbin/mirilla-gate|Defaults:mirilla !requiretty' "$sudoers"
+}
+# A folder of root with the marks of an earlier add, or with nothing in it.
+our_folder() {
+    [ -d "$home" ] && [ ! -L "$home" ] && [ "$(stat -c %u "$home")" = 0 ] &&
+        { [ -e "$home/slot1" ] || grep -qs /usr/local/sbin/mirilla-gate "$keys" ||
+            [ -z "$(find "$home" -mindepth 1 ! -path "$home/.ssh")" ]; }
+}
+# What is already there under our names must be ours, or nothing at all is changed.
+refuse() { echo "mirilla: $1; nothing was changed" >&2; exit 3; }
+if id mirilla >/dev/null 2>&1; then
+    [ "$(getent passwd mirilla | cut -d: -f6)" = "$home" ] || refuse "another mirilla account already exists"
+else
+    ! getent group mirilla >/dev/null || refuse "a group named mirilla already exists"
+    if [ -e "$home" ] || [ -L "$home" ]; then our_folder || refuse "$home already holds something else"; fi
+fi
+if [ -e "$sudoers" ] || [ -L "$sudoers" ]; then our_rule || refuse "$sudoers holds another rule"; fi
 # Nothing half made stays behind, also when a step fails.
 trap 'rm -f "$new" "$keys.new" "$rule"' EXIT
 trap 'exit 1' HUP INT TERM
 if id mirilla >/dev/null 2>&1; then
-    [ "$(getent passwd mirilla | cut -d: -f6)" = "$home" ] ||
-        { echo "mirilla: another mirilla account already exists" >&2; exit 3; }
+    :
 elif command -v useradd >/dev/null; then
     useradd --system --user-group --no-create-home --home-dir "$home" --shell /bin/sh mirilla
 else
-    addgroup -S mirilla && adduser -S -D -H -h "$home" -s /bin/sh -G mirilla mirilla
+    addgroup -S mirilla
+    adduser -S -D -H -h "$home" -s /bin/sh -G mirilla mirilla || { delgroup mirilla; exit 3; }
 fi
 echo 'mirilla:*' | chpasswd -e  # no password can ever match; certificates still work
 # Everything belongs to root, so the account cannot widen its own access.
@@ -56,17 +78,17 @@ if [ "$mode" = full ]; then
     # No arguments in the rule: the program checks its words, and sudo-rs takes no wildcards there.
     echo 'mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate' > "$rule"
     for file in /etc/sudoers /etc/sudoers.d/*; do
-        if [ "$file" != /etc/sudoers.d/mirilla ] && grep -qs '^[^#]*requiretty' "$file"; then
+        if [ "$file" != "$sudoers" ] && grep -qs '^[^#]*requiretty' "$file"; then
             echo 'Defaults:mirilla !requiretty' >> "$rule"
             break
         fi
     done
     visudo -cqf "$rule"
-    install -m 440 -o root -g root "$rule" /etc/sudoers.d/mirilla
+    install -m 440 -o root -g root "$rule" "$sudoers"
     : > "$home/full"  # tells the program that it may use the rule
     chmod 644 "$home/full"
 else
-    rm -f "$home/full" /etc/sudoers.d/mirilla
+    rm -f "$home/full" "$sudoers"
     if [ -n "$journal" ] && ! joined; then
         if command -v usermod >/dev/null; then usermod -a -G systemd-journal mirilla
         else addgroup mirilla systemd-journal; fi
