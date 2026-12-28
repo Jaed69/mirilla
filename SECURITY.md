@@ -12,4 +12,4 @@ These count as security problems:
 - a question that leaves no trace in the server's log, except where the answer says so;
 - a common shape of password or token that the logs show unhidden (use an invented one in the report).
 
-What the README lists under [Limits](README.md#limits) is known.
+What the [page about trust](docs/trust.md#what-could-go-wrong) lists is known.

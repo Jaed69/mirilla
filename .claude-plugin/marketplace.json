@@ -1,0 +1,12 @@
+{
+  "name": "mirilla",
+  "owner": { "name": "Jaed69", "url": "https://github.com/Jaed69" },
+  "metadata": { "description": "Let your agent look at your servers, without letting it in." },
+  "plugins": [
+    {
+      "name": "mirilla",
+      "source": "./",
+      "description": "Look at your Linux servers over SSH: read-only, no keys, five-minute certificates."
+    }
+  ]
+}
