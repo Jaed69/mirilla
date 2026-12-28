@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """mirilla: let any agent look at the user's servers by name, without keys and without being able to change them."""
 
 import argparse
@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -13,6 +14,10 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+# The root-owned copy that "mirilla setup" makes, and what it holds.
+INSTALLED = "/usr/local/lib/mirilla"
+COPIED = ("mirilla", "SKILL.md", "local/setup.sh", "local/ca-sign", "local/mirilla-ca.socket",
+          "local/mirilla-ca@.service", "server/install.sh", "server/mirilla-gate", "server/uninstall.sh")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "mirilla")
 SERVERS, KNOWN = os.path.join(CONFIG, "servers.json"), os.path.join(CONFIG, "known_hosts")
 CA_SOCKET = "/run/mirilla-ca.sock"
@@ -129,7 +134,10 @@ class Administrator:
         remote = ('f=$(mktemp) || exit 1; trap \'rm -f "$f"\' EXIT; trap "exit 1" HUP INT TERM; '
                   f'echo {packed} | base64 -d > "$f" || exit 1; '
                   'if [ "$(id -u)" = 0 ]; then sh "$f"; else sudo sh "$f"; fi')
-        if subprocess.run([*self.command(*(["-t"] if sys.stdin.isatty() else [])), remote]).returncode:
+        code = subprocess.run([*self.command(*(["-t"] if sys.stdin.isatty() else [])), remote]).returncode
+        if code == 4:  # uninstall.sh looked again and found something
+            raise Failed("something is left on the server; see the list above")
+        if code:
             raise Failed("the server did not accept the change; see the message above")
 
     def host_keys(self):
@@ -158,8 +166,32 @@ def as_administrator(args, script):
             admin.close()
 
 
+def contents(folder, path):
+    try:
+        with open(os.path.join(folder, path), "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def use_installed_copy(argv):
+    """What is installed as root comes from the root-owned copy, not from files a program of the user can edit."""
+    installed = os.path.join(INSTALLED, "mirilla")
+    if HERE == os.path.realpath(INSTALLED) or not os.path.exists(installed):
+        return
+    if any(contents(HERE, path) != contents(INSTALLED, path) for path in COPIED):
+        print("mirilla: this copy differs from the installed one, which runs; run mirilla setup to update it",
+              file=sys.stderr, flush=True)
+    os.execv(sys.executable, [sys.executable, "-I", installed, *argv])
+
+
 def cmd_setup(args):
-    if subprocess.run(["sudo", "sh", os.path.join(HERE, "local", "setup.sh")]).returncode:
+    script = os.path.join(HERE, "local", "setup.sh")
+    if args.remove:
+        if subprocess.run(["sudo", "sh", script, "remove"]).returncode:
+            raise Failed("this computer is not clean; see the message above")
+        return 0
+    if subprocess.run(["sudo", "sh", script]).returncode:
         raise Failed("this computer was not prepared; see the message above")
     with tempfile.TemporaryDirectory(prefix="mirilla-", dir=RUNTIME) as folder:
         certificate(folder, "setup")
@@ -180,19 +212,54 @@ def verdict(outside, check):
     return ""
 
 
+def install_script(full, authority, tag):
+    """What "add" runs as root on the server."""
+    script = read(HERE, "server", "install.sh")
+    for mark, value in (("@MODE@", "full" if full else "basic"), ("@CA@", f"{authority} {tag}"), ("@KEY@", authority),
+                        ("@TAG@", tag), ("@AUDIT@", read(HERE, "server", "mirilla-gate").rstrip("\n"))):
+        script = script.replace(mark, value)
+    return script
+
+
+def show(args, script):
+    """Say what "add" would change before it does: no connection, nothing touched."""
+    how = [args.name, args.target] + (["-i", args.identity] if args.identity else [])
+    how += ["-p", str(args.port)] if args.port else []
+    changes = ["account mirilla: a system account with no password",
+               "folder /var/lib/mirilla: owned by root, with four lock files and the access line",
+               "program /usr/local/sbin/mirilla-gate: the only thing that account can run",
+               "access line in the account's authorized keys file: certificates of this computer, valid five minutes, "
+               "may run that program and nothing else"]
+    if args.full:
+        changes += ["sudo rule /etc/sudoers.d/mirilla: the account may run that program, and only it, as root",
+                    "file /var/lib/mirilla/full: tells the program to use the rule",
+                    "group: none; the account is taken out of systemd-journal"]
+    else:
+        changes += ["group: the account joins systemd-journal, if the server has it, to read the system's log",
+                    "no sudo rule: nothing runs as root for a question (one from an earlier add is removed)"]
+    changes += ["opens no ports, leaves nothing running"]
+    print(f"mirilla add would change this on {args.target} ({'full' if args.full else 'basic'} mode):")
+    print("".join(f"- {change}\n" for change in changes))
+    print(f"To take it all out: {shlex.join(['mirilla', 'remove', *how])}")
+    print("Nothing was touched and no connection was made. The script that would run as root:\n")
+    sys.stdout.write(script)
+
+
 def cmd_add(args):
     if not NAME.fullmatch(args.name) or args.name in COMMANDS:
         raise Failed("the name uses lowercase letters, numbers and dashes")
     try:
         authority = " ".join(read(CA_PUBLIC).split()[:2])
     except FileNotFoundError:
-        raise Failed("run mirilla setup first") from None
+        if not args.show:
+            raise Failed("run mirilla setup first") from None
+        authority = "(made by mirilla setup)"
     # The server keeps one line per computer, told apart by this name.
     tag = "mirilla-ca@" + re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname())
-    script = read(HERE, "server", "install.sh")
-    for mark, value in (("@CA@", f"{authority} {tag}"), ("@KEY@", authority), ("@TAG@", tag),
-                        ("@AUDIT@", read(HERE, "server", "mirilla-gate").rstrip("\n"))):
-        script = script.replace(mark, value)
+    script = install_script(args.full, authority, tag)
+    if args.show:
+        show(args, script)
+        return 0
     address, keys = as_administrator(args, script)
     save({**servers(), args.name: address}, args.name, keys)
     if ask(args.name, ["status"]).returncode == 255:  # ssh's own failure; a part of the answer may fail alone
@@ -201,7 +268,9 @@ def cmd_add(args):
     problem = verdict(*(ask(args.name, [word], capture_output=True, text=True) for word in ("id", "check")))
     if problem:
         raise Failed(problem)
-    print(f"\n{args.name} is ready: mirilla {args.name} help")
+    mode = "full mode: the questions marked [full] run as root" if args.full else (
+        "basic mode: nothing runs as root; add --full allows the rest")
+    print(f"\n{args.name} is ready ({mode}): mirilla {args.name} help")
     return 0
 
 
@@ -238,7 +307,9 @@ def main(argv):
     sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
     sub.add_parser("list", help="the servers").set_defaults(func=cmd_list)
     sub.add_parser("log", help="certificates given lately").set_defaults(func=cmd_log)
-    sub.add_parser("setup", help="[user] prepare this computer, once").set_defaults(func=cmd_setup)
+    p = sub.add_parser("setup", help="[user] prepare this computer, once; --remove takes mirilla out of it")
+    p.add_argument("--remove", action="store_true", help="take mirilla out of this computer and check")
+    p.set_defaults(func=cmd_setup)
     for command, func, text in (("add", cmd_add, "[user] add or update a server, with your administrator access"),
                                 ("remove", cmd_remove, "[user] take the agents' access out of a server")):
         p = sub.add_parser(command, help=text)
@@ -246,8 +317,14 @@ def main(argv):
         p.add_argument("target", metavar="USER@HOST", help="or a name from your SSH settings")
         p.add_argument("-i", dest="identity", metavar="KEY")
         p.add_argument("-p", dest="port", type=int)
+        if command == "add":
+            p.add_argument("--full", action="store_true",
+                           help="let the questions that need administrator rights run as root, through one sudo rule")
+            p.add_argument("--show", action="store_true", help="print what would change, and touch nothing")
         p.set_defaults(func=func)
     args = parser.parse_args(argv)
+    if args.command in ("add", "remove") or (args.command == "setup" and args.remove):
+        use_installed_copy(argv)
     return args.func(args)
 
 

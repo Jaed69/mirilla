@@ -3,7 +3,7 @@ Description=Sign one short-lived SSH certificate
 CollectMode=inactive-or-failed
 
 [Service]
-ExecStart=/usr/local/lib/mirilla/ca-sign
+ExecStart=/usr/local/lib/mirilla/local/ca-sign
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal

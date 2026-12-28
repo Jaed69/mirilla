@@ -7,6 +7,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C SYSTE
 export PATH LC_ALL SYSTEMD_COLORS
 SELF=/usr/local/sbin/mirilla-gate
 LOCKS=/var/lib/mirilla
+FULL=$LOCKS/full  # written by root only when the owner adds the server with --full
 NL='
 '
 
@@ -22,18 +23,20 @@ processes                            what uses most processor and memory (names 
 services                             running and failed services
 service NAME                         state, restarts and memory of one service
 logs SERVICE [--lines N] [--since T] its log (N up to 2000; T like 30m, 2h, 7d)
-containers                           Docker containers with their state and ports
-container NAME                       state, health, limits, restarts, networks and mounts
-container-logs NAME [--lines N] [--since T]
-usage                                processor and memory of each container, Docker disk use
+containers                           Docker containers with their state and ports [full]
+container NAME                       state, health, limits, restarts, networks and mounts [full]
+container-logs NAME [--lines N] [--since T]                                              [full]
+usage                                processor and memory of each container, Docker disk use [full]
 ports                                open ports and the program behind each
-firewall                             firewall rules
+firewall                             firewall rules [full]
 updates                              packages waiting for an update
 logins [--since T]                   who signed in over SSH and how many attempts failed
-ssh-config                           sign-in settings of the SSH server
+ssh-config                           sign-in settings of the SSH server [full]
 cert DOMAIN                          expiry of the certificate this server presents
-check                                whether this account may use its sudo rule
+check                                whether this account may do what its mode says
 EOF
+    if [ -e "$FULL" ]; then echo "mode: full ([full] questions run as root)"
+    else echo "mode: basic (nothing runs as root; the owner allows [full] with: mirilla add --full)"; fi
 }
 
 # Hide the usual shapes of a secret. A safety net, not a guarantee.
@@ -161,8 +164,16 @@ options() {  # sets lines and seconds
 
 none() { [ "$#" -eq 0 ] || die "too many words; run help"; }
 
+# Without full mode nothing runs as root: the question is answered as the account, or not at all.
 # sudo runs as a child, never by exec: it closes the queue's lock, which this shell must keep.
 as_root() {
+    if [ ! -e "$FULL" ]; then
+        case $1 in
+            logs|logins|ports|check) return 0 ;;
+            *) die "this server answers only what needs no administrator rights; the owner can allow $1 with:" \
+                "mirilla add --full" ;;
+        esac
+    fi
     [ "$(id -u)" != 0 ] || return 0
     rc=0
     sudo -n "$SELF" run "$@" || rc=$?
@@ -232,7 +243,10 @@ mount: {{.Source}} -> {{.Destination}} (write: {{.RW}}){{end}}' -- "$1" ;;
             none "$@"; need docker
             show docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.PIDs}}'
             title disk; show docker system df ;;
-        ports) none "$@"; need ss; show ss -Htulnp ;;
+        ports)
+            none "$@"; need ss
+            [ -e "$FULL" ] || echo "program names of other accounts need full mode"
+            show ss -Htulnp ;;
         firewall)
             none "$@"
             if has nft; then show nft list ruleset

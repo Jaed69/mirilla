@@ -1,8 +1,10 @@
 # Runs as root on the server, sent by "mirilla add". Running it again updates it.
 set -eu
 umask 022
+# basic: nothing ever runs as root for a question. full: one sudo rule, for the program below only.
+mode=@MODE@
 [ "$(id -u)" = 0 ] || { echo "mirilla: this account cannot use sudo; use an administrator" >&2; exit 3; }
-if ! command -v sudo >/dev/null || ! command -v visudo >/dev/null; then
+if [ "$mode" = full ] && { ! command -v sudo >/dev/null || ! command -v visudo >/dev/null; }; then
     echo "mirilla: the server needs sudo installed" >&2; exit 3
 fi
 for tool in logger flock; do
@@ -40,18 +42,36 @@ MIRILLA_GATE_EOF
 chown root:root "$new"
 chmod 755 "$new"
 mv "$new" /usr/local/sbin/mirilla-gate
-[ -d /etc/sudoers.d ] || install -d -m 750 /etc/sudoers.d
-rule=$(mktemp)
-# No arguments in the rule: the program checks its words, and sudo-rs takes no wildcards there.
-echo 'mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate' > "$rule"
-for file in /etc/sudoers /etc/sudoers.d/*; do
-    if [ "$file" != /etc/sudoers.d/mirilla ] && grep -qs '^[^#]*requiretty' "$file"; then
-        echo 'Defaults:mirilla !requiretty' >> "$rule"
-        break
+# The group that reads the system's log: only basic mode needs it.
+journal=
+if getent group systemd-journal >/dev/null; then journal=1; fi
+joined() { case " $(id -nG mirilla) " in *" systemd-journal "*) return 0 ;; *) return 1 ;; esac; }
+if [ "$mode" = full ]; then
+    if joined; then
+        if command -v gpasswd >/dev/null; then gpasswd -d mirilla systemd-journal >/dev/null
+        else delgroup mirilla systemd-journal; fi
     fi
-done
-visudo -cqf "$rule"
-install -m 440 -o root -g root "$rule" /etc/sudoers.d/mirilla
+    [ -d /etc/sudoers.d ] || install -d -m 750 /etc/sudoers.d
+    rule=$(mktemp)
+    # No arguments in the rule: the program checks its words, and sudo-rs takes no wildcards there.
+    echo 'mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate' > "$rule"
+    for file in /etc/sudoers /etc/sudoers.d/*; do
+        if [ "$file" != /etc/sudoers.d/mirilla ] && grep -qs '^[^#]*requiretty' "$file"; then
+            echo 'Defaults:mirilla !requiretty' >> "$rule"
+            break
+        fi
+    done
+    visudo -cqf "$rule"
+    install -m 440 -o root -g root "$rule" /etc/sudoers.d/mirilla
+    : > "$home/full"  # tells the program that it may use the rule
+    chmod 644 "$home/full"
+else
+    rm -f "$home/full" /etc/sudoers.d/mirilla
+    if [ -n "$journal" ] && ! joined; then
+        if command -v usermod >/dev/null; then usermod -a -G systemd-journal mirilla
+        else addgroup mirilla systemd-journal; fi
+    fi
+fi
 # One authority line for each computer: replace this one's, keep the others.
 cat > "$keys.new" <<'CA_EOF'
 cert-authority,restrict,principals="mirilla",command="/usr/local/sbin/mirilla-gate gate" @CA@

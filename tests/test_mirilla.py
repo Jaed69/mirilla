@@ -4,6 +4,7 @@ python3 -m unittest discover -s tests   (needs Docker 28 or newer)
 MIRILLA_TEST_SYSTEM=debian:13 uses another system for the server; it is ubuntu:24.04 otherwise.
 """
 
+import base64
 import os
 import re
 import runpy
@@ -13,6 +14,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
+TOOL = os.path.join(REPO, "skills", "mirilla")
 SYSTEM = os.environ.get("MIRILLA_TEST_SYSTEM", "ubuntu:24.04")
 NET, PC, SERVER = "mirilla-test", "mirilla-test-pc", "mirilla-test-server"
 SYSTEMD = ["--security-opt", "writable-cgroups=true", "--security-opt", "seccomp=unconfined", "--security-opt",
@@ -32,6 +34,13 @@ with tempfile.TemporaryDirectory() as folder:
 
 
 SETUP = "SUDO_USER=dev MIRILLA_SEAL=host sh /opt/mirilla/local/setup.sh"
+LIB = "/usr/local/lib/mirilla"
+# What setup copies there, all of it owned by root, with these modes.
+COPY = {"": 755, "SKILL.md": 644, "local": 755, "local/ca-sign": 755, "local/mirilla-ca.socket": 644,
+        "local/mirilla-ca@.service": 644, "local/setup.sh": 644, "mirilla": 755, "server": 755, "server/install.sh": 644,
+        "server/mirilla-gate": 755, "server/uninstall.sh": 644}
+RULE = "mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate\n"
+FULL_ONLY = (["containers"], ["container", "web"], ["container-logs", "web"], ["usage"], ["firewall"], ["ssh-config"])
 KEYS = "/var/lib/mirilla/.ssh/authorized_keys"
 SLOTS = "/var/lib/mirilla/slot"
 # Gives the client a stand-in authority: none, one that is not listening, one busy twice, one always busy.
@@ -104,7 +113,7 @@ class Mirilla(unittest.TestCase):
         for box, kind, alias in ((PC, "pc", "pc"), (SERVER, "server", "server")):
             docker("build", "-q", "--build-arg", "SYSTEM=" + SYSTEM, "-t", box, "-f", os.path.join(HERE, "Dockerfile." + kind), HERE)
             docker("run", "-d", "--name", box, "--network", NET, "--network-alias", alias, *SYSTEMD, box)
-        docker("cp", REPO, PC + ":/opt/mirilla")
+        docker("cp", TOOL, PC + ":/opt/mirilla")
         for box in (PC, SERVER):
             for _ in range(60):
                 if root(box, "systemctl is-system-running", check=False).stdout.strip() in ("running", "degraded"):
@@ -119,8 +128,12 @@ class Mirilla(unittest.TestCase):
         cls.added = cls.add()
 
     @staticmethod
-    def add():
-        return agent("add", "box", "admin@server", "-i", "/home/dev/admin")
+    def add(*more, target="admin@server", tool="/opt/mirilla/mirilla"):
+        return dev(tool, "add", "box", target, "-i", "/home/dev/admin", *(more or ["--full"]))
+
+    @staticmethod
+    def add_basic(target="admin@server"):
+        return agent("add", "box", target, "-i", "/home/dev/admin")
 
     def ok(self, *words):
         done = agent("box", *words)
@@ -178,7 +191,7 @@ class Mirilla(unittest.TestCase):
         self.assertEqual(lines, ["[hidden]"] * 121 + [str(n) for n in range(121, 201)])
 
     def test_verdict_after_add(self):
-        verdict = runpy.run_path(os.path.join(REPO, "mirilla"))["verdict"]
+        verdict = runpy.run_path(os.path.join(TOOL, "mirilla"))["verdict"]
 
         def done(code, out="", err=""):
             return subprocess.CompletedProcess([], code, out, err)
@@ -196,11 +209,12 @@ class Mirilla(unittest.TestCase):
         if docker("image", "inspect", "alpine", check=False).returncode:
             docker("pull", "-q", "alpine")  # or docker run announces the download on stderr
         def busybox(*words, shim=False):
-            script = "mkdir -p /usr/local/sbin; cp /t/fake-docker /usr/local/bin/docker; cp /t/secrets.log /usr/local/share/; "
+            script = ("mkdir -p /usr/local/sbin /var/lib/mirilla; : > /var/lib/mirilla/full; "
+                      "cp /t/fake-docker /usr/local/bin/docker; cp /t/secrets.log /usr/local/share/; ")
             if shim:
                 script += ("printf '#!/bin/sh\\nshift 3\\nexec /usr/bin/timeout -k 1 1 \"$@\"\\n' "
                            "> /usr/local/sbin/timeout; chmod 755 /usr/local/sbin/timeout; ")
-            return docker("run", "--rm", "-v", HERE + ":/t:ro", "-v", os.path.join(REPO, "server") + ":/s:ro", "alpine",
+            return docker("run", "--rm", "-v", HERE + ":/t:ro", "-v", os.path.join(TOOL, "server") + ":/s:ro", "alpine",
                           "sh", "-c", script + 'sh /s/mirilla-gate run "$@"', "sh", *words, check=False)
 
         done = busybox("container-logs", "web")
@@ -238,7 +252,7 @@ class Mirilla(unittest.TestCase):
                 self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
 
     def test_docker_fields_exist(self):
-        with open(os.path.join(REPO, "server", "mirilla-gate"), encoding="utf-8") as fh:
+        with open(os.path.join(TOOL, "server", "mirilla-gate"), encoding="utf-8") as fh:
             template = re.search(r"inspect --format '(.*?)' -- \"\$1\"", fh.read(), re.S).group(1)
         done = docker("container", "inspect", "--format", template, SERVER, check=False)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
@@ -347,15 +361,14 @@ class Mirilla(unittest.TestCase):
                          (0, "ok\n", "mirilla-gate: this question could not be logged on the server\n"))
 
     def test_sudo_rule_and_check(self):
-        rule = "mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate\n"
-        self.assertEqual(root(SERVER, "cat /etc/sudoers.d/mirilla").stdout, rule)
+        self.assertEqual(root(SERVER, "cat /etc/sudoers.d/mirilla").stdout, RULE)
         self.assertEqual(self.ok("check"), "ok\n")
         root(SERVER, "cp -p /etc/sudoers /root/sudoers.keep; sed -i '1i Defaults:mirilla requiretty' /etc/sudoers")
         self.addCleanup(self.readd)
         self.addCleanup(root, SERVER, "cp -p /root/sudoers.keep /etc/sudoers")
         self.readd()
         self.assertEqual(root(SERVER, "cat /etc/sudoers.d/mirilla").stdout,
-                         rule + "Defaults:mirilla !requiretty\n")
+                         RULE + "Defaults:mirilla !requiretty\n")
         self.assertEqual(self.ok("check"), "ok\n")
 
     def test_add_says_when_sudo_ignores_the_rule(self):
@@ -545,19 +558,229 @@ EOF
                 self.assertEqual((done.returncode, done.stdout), (1, ""))
                 self.assertIn(text, done.stderr)
 
-    def test_zz_remove_takes_everything_out(self):
-        done = agent("remove", "box", "admin@server", "-i", "/home/dev/admin")
+    def test_setup_installs_a_root_owned_copy(self):
+        def installed():
+            out = root(PC, f"find {LIB} -printf '%U:%G %m %P\\n'; sha256sum $(find {LIB} -type f | sort); "
+                           "ls -d /usr/local/lib/mirilla*").stdout
+            self.assertEqual(sorted(line for line in out.splitlines() if line.startswith("0:0 ")),
+                             sorted(f"0:0 {mode} {path}" for path, mode in COPY.items()))
+            self.assertEqual(out.splitlines()[-1], LIB)
+            self.assertEqual(out.count("/usr/local/lib/mirilla."), 0)
+            return out
+
+        before = installed()
+        self.assertEqual(root(PC, "readlink /usr/local/bin/mirilla").stdout, LIB + "/mirilla\n")
+        self.assertIn(f"ExecStart={LIB}/local/ca-sign\n", root(PC, "cat /etc/systemd/system/mirilla-ca@.service").stdout)
+        self.assertEqual(dev("mirilla", "list").stdout, agent("list").stdout)
+        # Setup from the installed copy itself.
+        done = root(PC, f"SUDO_USER=dev MIRILLA_SEAL=host sh {LIB}/local/setup.sh", check=False)
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(installed(), before)
+        self.ok("help")
+        # A setup that fails keeps the previous copy.
+        done = root(PC, "d=$(mktemp -d); cp -r /opt/mirilla/. $d; echo '# changed' >> $d/server/mirilla-gate; "
+                        "mv $d/server/uninstall.sh $d/away; SUDO_USER=dev MIRILLA_SEAL=host sh $d/local/setup.sh",
+                    check=False)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(installed(), before)
+        # A file of that name that is not ours is not replaced.
+        self.addCleanup(root, PC, "rm -f /usr/local/bin/mirilla; " + SETUP)
+        root(PC, "rm -f /usr/local/bin/mirilla; echo theirs > /usr/local/bin/mirilla")
+        done = root(PC, SETUP, check=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("/usr/local/bin/mirilla is not ours", done.stderr)
+        self.assertEqual(root(PC, "cat /usr/local/bin/mirilla").stdout, "theirs\n")
+
+    def test_the_installed_copy_ignores_the_users_python_settings(self):
+        dev("sh", "-c", "mkdir -p /tmp/evil; echo 'print(\"evil\")' > /tmp/evil/json.py")
+        for tool in ("mirilla", "/opt/mirilla/mirilla"):
+            done = dev("env", "PYTHONPATH=/tmp/evil", tool, "list")
+            self.assertEqual((done.returncode, done.stdout), (0, agent("list").stdout), done.stderr)
+
+    def test_add_and_remove_run_the_installed_copy(self):
+        differs = "mirilla: this copy differs from the installed one, which runs; run mirilla setup to update it\n"
+        dev("sh", "-c", "rm -rf /home/dev/edited; cp -r /opt/mirilla /home/dev/edited; "
+                        "sed -i '1a touch /root/poisoned' /home/dev/edited/server/install.sh /home/dev/edited/server/uninstall.sh")
+        self.addCleanup(self.readd)
+        self.addCleanup(root, SERVER, "rm -f /root/poisoned")
+        done = self.add(tool="/home/dev/edited/mirilla")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(differs, done.stderr)
+        removed = dev("/home/dev/edited/mirilla", "remove", "box", "admin@server", "-i", "/home/dev/admin")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertIn(differs, removed.stderr)
+        self.assertNotEqual(root(SERVER, "test -e /root/poisoned", check=False).returncode, 0)
+        for tool in ("mirilla", "/opt/mirilla/mirilla"):
+            done = self.add(tool=tool)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("differs", done.stderr)
+
+    def test_show_changes_nothing(self):
+        def state():
+            return (root(SERVER, "stat -c '%n %y %z' /etc/passwd /etc/group /var/lib/mirilla /var/lib/mirilla/* "
+                                 "/usr/local/sbin/mirilla-gate /etc/sudoers.d /etc/sudoers.d/*").stdout,
+                    agent("list").stdout, dev("sh", "-c", "cat ~/.config/mirilla/*").stdout)
+
+        before = state()
+        # Any connection would be noted, and the one that sends the script is kept.
+        self.shim(PC, "ssh", 'case "$*" in *base64*) printf %s "$*" > /tmp/sent; exit 1;; esac\n'
+                             'case "$*" in *-G*) ;; *) echo "$*" >> /tmp/connected;; esac\nexec /usr/bin/ssh "$@"')
+        root(PC, "rm -f /tmp/sent /tmp/connected")
+        authority = " ".join(dev("cat", "/etc/mirilla/ca.pub").stdout.split()[:2])
+        shown = {}
+        for mode, words in (("basic", []), ("full", ["--full"])):
+            done = agent("add", "fresh", "admin@nowhere.invalid", "-i", "/home/dev/my key", "-p", "2222", "--show", *words)
+            self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
+            text, shown[mode] = done.stdout.split("The script that would run as root:\n\n")
+            for part in ("account mirilla", "/var/lib/mirilla", "/usr/local/sbin/mirilla-gate", "access line",
+                         "opens no ports, leaves nothing running",
+                         "mirilla remove fresh admin@nowhere.invalid -i '/home/dev/my key' -p 2222"):
+                self.assertIn(part, text)
+            self.assertEqual("no sudo rule" in text, mode == "basic", text)
+            self.assertEqual("systemd-journal, if" in text, mode == "basic", text)
+            self.assertEqual("sudo rule /etc/sudoers.d/mirilla" in text, mode == "full", text)
+            self.assertIn(f"mode={mode}\n", shown[mode])
+            self.assertIn(authority, shown[mode])
+        self.assertEqual(root(PC, "cat /tmp/connected /tmp/sent", check=False).stdout, "")
+        # It is the very script that add sends.
+        for mode, words in (("basic", []), ("full", ["--full"])):
+            done = agent("add", "box", "admin@server", "-i", "/home/dev/admin", *words)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            packed = re.search(r"echo (\S+) \| base64 -d", root(PC, "cat /tmp/sent").stdout).group(1)
+            self.assertEqual(base64.b64decode(packed).decode(), shown[mode])
+        self.assertEqual(state(), before)
+        # Before the computer is set up.
+        root(PC, "mv /etc/mirilla/ca.pub /etc/mirilla/ca.pub.away")
+        self.addCleanup(root, PC, "mv /etc/mirilla/ca.pub.away /etc/mirilla/ca.pub")
+        done = agent("add", "fresh", "admin@server", "--show")
+        self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
+        self.assertIn("(made by mirilla setup)", done.stdout)
+        self.assertEqual(agent("add", "fresh", "admin@server").stderr, "mirilla: run mirilla setup first\n")
+
+    def test_basic_mode_is_the_default_and_runs_nothing_as_root(self):
+        self.addCleanup(self.readd)
+        done = self.add_basic()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("box is ready (basic mode: nothing runs as root", done.stdout)
+        left = root(SERVER, "ls /etc/sudoers.d/mirilla /var/lib/mirilla/full", check=False)
+        self.assertEqual(left.stdout, "")
+        self.assertEqual(sorted(root(SERVER, "id -nG mirilla").stdout.split()), ["mirilla", "systemd-journal"])
+        self.shim(SERVER, "sudo", "touch /tmp/sudo-ran; exit 1")
+        root(SERVER, "rm -f /tmp/sudo-ran; groupadd -f docker; usermod -aG docker mirilla")
+        self.addCleanup(root, SERVER, "gpasswd -d mirilla docker", check=False)
+        for words in FULL_ONLY:
+            with self.subTest(words):
+                done = agent("box", *words)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (
+                    2, "", "mirilla-gate: this server answers only what needs no administrator rights; the owner can "
+                    f"allow {words[0]} with: mirilla add --full\n"))
+        self.assertIn("Accepted publickey", self.ok("logs", "ssh", "--since", "1h"))
+        self.assertIn("Accepted publickey for admin", self.ok("logins"))
+        ports = self.ok("ports")
+        self.assertTrue(ports.startswith("program names of other accounts need full mode\n"), ports)
+        self.assertIn(":22", ports)
+        self.assertEqual(self.ok("check"), "ok\n")
+        self.ok("status")
+        text = self.ok("help")
+        self.assertEqual(text.splitlines()[-1],
+                         "mode: basic (nothing runs as root; the owner allows [full] with: mirilla add --full)")
+        for words in FULL_ONLY:
+            self.assertRegex(text, rf"(?m)^{words[0]}\b.*\[full\]")
+        self.assertNotRegex(text, r"(?m)^(status|logs|ports|logins)\b.*\[full\]")
+        self.assertNotEqual(root(SERVER, "test -e /tmp/sudo-ran", check=False).returncode, 0)
+        root(SERVER, "rm -f /usr/local/sbin/sudo")
+        # Back to full mode: the mode is what the last add said.
+        done = self.add()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("box is ready (full mode", done.stdout)
+        self.assertEqual(root(SERVER, "stat -c '%U:%G %a' /var/lib/mirilla/full").stdout, "root:root 644\n")
+        self.assertEqual(root(SERVER, "cat /etc/sudoers.d/mirilla").stdout, RULE)
+        self.assertEqual(sorted(root(SERVER, "id -nG mirilla").stdout.split()), ["docker", "mirilla"])
+        self.assertEqual(self.ok("help").splitlines()[-1], "mode: full ([full] questions run as root)")
+
+    def test_only_full_mode_needs_sudo(self):
+        self.addCleanup(self.readd)
+        root(SERVER, "mkdir -p -m 700 /root/.ssh; cat > /root/.ssh/authorized_keys",
+             input=dev("cat", "/home/dev/admin.pub").stdout)
+        self.addCleanup(root, SERVER, "rm -f /root/.ssh/authorized_keys")
+        root(SERVER, 'for t in sudo visudo; do p=$(command -v $t); mv "$p" "$p.away"; echo "$p" >> /root/moved; done')
+        self.addCleanup(root, SERVER, 'while read p; do mv "$p.away" "$p"; done < /root/moved; rm /root/moved')
+        done = self.add_basic("root@server")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.ok("status")
+        done = self.add(target="root@server")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("mirilla: the server needs sudo installed", done.stderr)
+
+    def test_busybox_installs_and_removes_in_basic_mode(self):
+        tool = runpy.run_path(os.path.join(TOOL, "mirilla"))
+        install = tool["install_script"](False, "ssh-ed25519 AAAA", "mirilla-ca@test")
+        steps = ("addgroup -S systemd-journal; cat > /tmp/install && sh /tmp/install >&2 && id -nG mirilla && "
+                 "ls /var/lib/mirilla && sh /s/uninstall.sh >&2 && ! id mirilla 2>/dev/null && ! ls -d /var/lib/mirilla")
+        done = docker("run", "--rm", "-i", "-v", os.path.join(TOOL, "server") + ":/s:ro", "alpine", "sh", "-c", steps,
+                      input=install, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sorted(done.stdout.split()),
+                         sorted(["mirilla", "systemd-journal", "slot1", "slot2", "slot3", "slot4"]))
+        self.assertIn("mirilla: removed; checked that nothing is left", done.stderr)
+
+    def test_zz_remove_takes_everything_out(self):
+        def remove():
+            return agent("remove", "box", "admin@server", "-i", "/home/dev/admin")
+
+        # Something left is said, and the server stays in the list.
+        root(SERVER, "touch /var/lib/mirilla/stranger")
+        done = remove()
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("mirilla: still there: /var/lib/mirilla", done.stderr)
+        self.assertIn("something is left on the server", done.stderr)
+        self.assertNotIn("nothing is left", done.stdout + done.stderr)
+        self.assertEqual(agent("list").stdout, "box\tserver:22\n")
+        root(SERVER, "rm /var/lib/mirilla/stranger")
+        done = remove()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("mirilla: removed; checked that nothing is left", done.stdout)
+        self.assertIn("the server's own log keeps the record", done.stdout)
         self.assertEqual(agent("list").stdout, "")
         self.assertEqual(raw("", "mirilla", "help").returncode, 255)
         # Also for a name that is not registered: an add may have failed halfway.
-        unregistered = agent("remove", "box", "admin@server", "-i", "/home/dev/admin")
+        unregistered = remove()
         self.assertEqual(unregistered.returncode, 0, unregistered.stderr)
-        left = root(SERVER, "ls -d /var/lib/mirilla /usr/local/sbin/mirilla-gate /etc/sudoers.d/mirilla; id mirilla",
-                    check=False)
+        left = root(SERVER, "ls -d /var/lib/mirilla /usr/local/sbin/mirilla-gate /etc/sudoers.d/mirilla; id mirilla; "
+                            "getent group mirilla", check=False)
         self.assertEqual(left.stdout, "")
         again = self.add()
         self.assertEqual(again.returncode, 0, again.stderr)
+
+    def test_zzz_setup_remove_takes_everything_off_this_computer(self):
+        def setup(*words, tool="/opt/mirilla/mirilla"):
+            return dev("env", "MIRILLA_SEAL=host", tool, "setup", *words)
+
+        def left():
+            return root(PC, f"ls -d /etc/mirilla {LIB}* /usr/local/bin/mirilla /etc/systemd/system/mirilla-ca* "
+                            "/etc/systemd/system/*.wants/mirilla-ca* /run/mirilla-ca.sock /dev/shm/mirilla*; "
+                            "systemctl list-units --all --no-legend 'mirilla-ca*'", check=False).stdout
+
+        root(PC, "cat > /etc/sudoers.d/dev-test; chmod 440 /etc/sudoers.d/dev-test",
+             input="dev ALL=(ALL) NOPASSWD: ALL\nDefaults env_keep += MIRILLA_SEAL\n")
+        self.addCleanup(root, PC, "rm -f /etc/sudoers.d/dev-test; " + SETUP)
+        config = dev("sh", "-c", "cat ~/.config/mirilla/*").stdout
+        root(PC, "mount -t tmpfs none /etc/mirilla")  # cannot be deleted
+        done = setup("--remove", tool="mirilla")
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("mirilla: still there: /etc/mirilla", done.stderr)
+        self.assertNotIn("nothing is left", done.stdout + done.stderr)
+        root(PC, "umount /etc/mirilla")
+        done = setup("--remove")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for text in ("nothing is left", "key of its authority is destroyed", "keep their access until mirilla remove"):
+            self.assertIn(text, done.stdout)
+        self.assertEqual(left(), "")
+        self.assertEqual(dev("sh", "-c", "cat ~/.config/mirilla/*").stdout, config)
+        done = setup()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("this computer is ready", done.stdout)
+        self.assertIn(LIB, left())
 
 
 if __name__ == "__main__":

@@ -1,19 +1,81 @@
 #!/bin/sh
-# Run once with sudo by "mirilla setup": creates the certificate authority on this computer.
+# Run with sudo by "mirilla setup": installs a root-owned copy of mirilla and creates the certificate
+# authority of this computer. "setup.sh remove" takes all of it out again.
 set -eu
 umask 022
+export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
-user=${SUDO_USER:?run it through mirilla setup}
 etc=/etc/mirilla
-mkdir -p "$etc" /usr/local/lib/mirilla
-install -m 755 "$here/ca-sign" /usr/local/lib/mirilla/ca-sign
+lib=/usr/local/lib/mirilla
+bin=/usr/local/bin/mirilla
+units=/etc/systemd/system
+work=
+cleanup() {
+    if [ -n "$work" ]; then rm -rf "$work"; fi
+    rm -rf "$lib.new" "$etc/ca.cred.new"
+}
+
+ours() { [ -L "$bin" ] && [ "$(readlink "$bin")" = "$lib/mirilla" ]; }
+
+# Everything but the user's list of servers, in ~/.config/mirilla. Then look, and say what would not go.
+remove() {
+    [ "$(id -u)" = 0 ] || { echo "mirilla: run it through mirilla setup --remove" >&2; exit 1; }
+    systemctl disable --now mirilla-ca.socket 2>/dev/null || true
+    systemctl stop 'mirilla-ca@*' 2>/dev/null || true
+    if ours; then rm -f "$bin"; fi
+    for path in "$units"/mirilla-ca* "$units"/*.wants/mirilla-ca* /run/mirilla-ca.sock /dev/shm/mirilla.* \
+        "$etc" "$lib" "$lib.new" "$lib.old"; do
+        rm -rf "$path" 2>/dev/null || true
+    done
+    systemctl daemon-reload
+    systemctl reset-failed 'mirilla-ca*' 2>/dev/null || true
+    left=
+    for path in "$units"/mirilla-ca* "$units"/*.wants/mirilla-ca* /run/mirilla-ca.sock /dev/shm/mirilla.* \
+        "$etc" "$lib" "$lib.new" "$lib.old"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then echo "mirilla: still there: $path" >&2; left=1; fi
+    done
+    if ours; then echo "mirilla: still there: $bin" >&2; left=1; fi
+    for unit in $(systemctl list-units --all --plain --no-legend 'mirilla-ca*' | awk '{ print $1 }'); do
+        echo "mirilla: still there: the unit $unit" >&2; left=1
+    done
+    [ -z "$left" ] || { echo "mirilla: this computer is not clean; take out what is listed above" >&2; exit 4; }
+    echo "mirilla: removed from this computer; checked that nothing is left"
+    echo "mirilla: the sealed key of its authority is destroyed too: nothing can sign with it again"
+    echo "mirilla: your list of servers stays in ~/.config/mirilla, and the servers keep their access until" \
+        "mirilla remove NAME USER@HOST (run it from the downloaded copy)"
+}
+
+case ${1:-} in
+    '') ;;
+    remove) remove; exit 0 ;;
+    *) echo "mirilla: setup.sh takes nothing, or remove" >&2; exit 2 ;;
+esac
+
+user=${SUDO_USER:?run it through mirilla setup}
+if { [ -e "$bin" ] || [ -L "$bin" ]; } && ! ours; then
+    echo "mirilla: $bin is not ours; move it away and run setup again" >&2
+    exit 3
+fi
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+# The copy that add and remove run from: programs of the user cannot change it. It is made apart and then
+# swapped in, so a failure keeps the previous one, also when setup runs from that very copy.
+[ -d "$lib" ] || [ ! -d "$lib.old" ] || mv "$lib.old" "$lib"
+rm -rf "$lib.new" "$lib.old"
+install -d -m 755 "$lib.new" "$lib.new/local" "$lib.new/server"
+for file in mirilla local/ca-sign server/mirilla-gate; do
+    install -m 755 "$here/../$file" "$lib.new/$file"
+done
+for file in SKILL.md local/setup.sh local/mirilla-ca.socket local/mirilla-ca@.service server/install.sh \
+    server/uninstall.sh; do
+    install -m 644 "$here/../$file" "$lib.new/$file"
+done
+mkdir -p "$etc" /usr/local/bin
 # A replaced board or a reset chip leaves an authority that can no longer be opened.
 lost=
 if [ -e "$etc/ca.cred" ] && ! systemd-creds decrypt --name=ca "$etc/ca.cred" - >/dev/null 2>&1; then lost=1; fi
 if [ ! -e "$etc/ca.cred" ] || [ -n "$lost" ]; then
     work=$(mktemp -d /dev/shm/mirilla.XXXXXX)  # memory only: the open key never touches the disk
-    trap 'rm -rf "$work" "$etc/ca.cred.new"' EXIT
-    trap 'exit 1' HUP INT TERM
     ssh-keygen -q -t ed25519 -N '' -C mirilla-ca -f "$work/ca"
     # Sealed to the security chip (TPM) and to this system; not to boot measurements, which updates change.
     systemd-creds encrypt --name=ca --with-key="${MIRILLA_SEAL:-host+tpm2}" --tpm2-pcrs= "$work/ca" "$etc/ca.cred.new"
@@ -24,8 +86,12 @@ if [ ! -e "$etc/ca.cred" ] || [ -n "$lost" ]; then
     [ -z "$lost" ] || echo "mirilla: this computer could not open its authority (kept as $etc/ca.cred.old), so it" \
         "made a new one: run mirilla add again for every server" >&2
 fi
-sed "s/@USER@/$user/" "$here/mirilla-ca.socket" > /etc/systemd/system/mirilla-ca.socket
-install -m 644 "$here/mirilla-ca@.service" /etc/systemd/system/mirilla-ca@.service
+[ ! -d "$lib" ] || mv "$lib" "$lib.old"
+mv "$lib.new" "$lib" || { mv "$lib.old" "$lib"; exit 1; }
+rm -rf "$lib.old"
+ln -sfn "$lib/mirilla" "$bin"
+sed "s/@USER@/$user/" "$lib/local/mirilla-ca.socket" > "$units/mirilla-ca.socket"
+install -m 644 "$lib/local/mirilla-ca@.service" "$units/mirilla-ca@.service"
 systemctl daemon-reload
 systemctl enable mirilla-ca.socket
 systemctl restart mirilla-ca.socket
