@@ -15,7 +15,7 @@ Before sending it:
 
 ```sh
 python3 -m unittest discover -s tests        # needs Docker 28 or newer
-shellcheck -s sh -e SC1091,SC2016 skills/mirilla/server/* skills/mirilla/local/ca-sign skills/mirilla/local/setup.sh
+shellcheck -s sh -e SC1091,SC2016 skills/mirilla/server/* skills/mirilla/local/ca-sign skills/mirilla/local/setup.sh skills/mirilla/local/register.sh
 ```
 
 Never include real server names, addresses or logs.

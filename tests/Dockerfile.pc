@@ -1,5 +1,11 @@
 FROM archlinux:latest
-RUN pacman -Syu --noconfirm --needed openssh python sudo >/dev/null \
-    && useradd -m dev && systemctl mask systemd-udevd systemd-networkd systemd-resolved
+RUN pacman -Syu --noconfirm --needed openssh python sudo polkit >/dev/null \
+    && useradd -m -G wheel dev && echo dev:right | chpasswd \
+    && echo 'dev ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/dev \
+    && mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/dev \
+    && systemctl mask systemd-udevd systemd-networkd systemd-resolved
+# Stand in for the windows: they keep what they would show and answer what the test says.
+COPY fake-window /usr/bin/zenity
+COPY fake-window /usr/bin/notify-send
 STOPSIGNAL SIGRTMIN+3
 CMD ["/usr/lib/systemd/systemd"]

@@ -2,7 +2,7 @@
 
 **Let your AI agent look at your servers, without letting it in.**
 
-A *mirilla* is the peephole in a door: you see who is there, and the door stays shut. With this tool your agent reads the state and the logs of a Linux server, but holds no key and cannot change anything. The limit is on the server, not in a prompt.
+A *mirilla* is the peephole in a door: you see who is there, and the door stays shut. With this tool your agent reads the state and the logs of a Linux server, but holds no key and cannot change anything. The limit is on the server, not in a prompt. If you want, the agent can also ask to run a command as root, and [nothing runs until you approve it with your password](#changes-with-your-approval).
 
 ```console
 $ mirilla shop status
@@ -76,6 +76,33 @@ Several servers at once: `mirilla web1,web2 status` or `mirilla all updates`. Fo
 
 **Basic mode** is the default: nothing runs as root for a question. **Full mode** (`add --full`) also answers about Docker, the firewall and the SSH settings, through one `sudo` rule for one program.
 
+## Changes, with your approval
+
+Optional, and off until you prepare it. Without it, Mirilla is read-only; with it, read-only unless you approve a change. It needs `zenity`, `notify-send` and polkit with an agent that asks for passwords, which the usual desktops have.
+
+```sh
+python3 mirilla/skills/mirilla/mirilla setup --admin     # once per computer: a new key, only for this
+mirilla add shop admin@203.0.113.7 -i KEY --admin --show # what would change; nothing is touched
+mirilla add shop admin@203.0.113.7 -i KEY --admin        # once per server, with --full too if you want it
+```
+
+An agent then asks like this:
+
+```sh
+mirilla admin shop --why "backups fail since Monday" 'systemctl restart backup'
+```
+
+1. A window shows the server, the reason and the whole command. You pick **Only this command**, **Anything for 10 minutes** or **Deny**.
+2. Your system asks for your password, and its text says what you are allowing. Without it nothing runs.
+
+During the 10 minutes each command shows a notification, and `mirilla admin-stop` ends them at once. They are for that server, not for one agent: any program of your user can use them.
+
+The key is sealed like the authority and only a root service opens it, so agents never see it. The list of these servers, with their addresses and host keys, also belongs to root, and an approval is good only for the exact entry you were shown. On the server, the `mirilla-admin` account runs the command through `sudo`, only after writing it in the log (`journalctl -t mirilla-admin`); `mirilla log` shows it on your computer, with the refused ones. `mirilla mcp` never offers any of this.
+
+**Two things go around the approval:** your user being in the `docker` group, which makes any of your programs root on your computer, and administrator keys without a passphrase that an agent can reach.
+
+A later plain `add` on the same address leaves this access as it is; run `add --admin` again to update it. To take only this out of a server, use `remove` and then `add` without `--admin`.
+
 ## Why not the usual ways?
 
 | | What stops a mistake or a tricked agent |
@@ -99,23 +126,23 @@ An answer that is not complete says so: a command that failed, took over 30 seco
 
 ## Update and take out
 
-- **Update:** `git pull`, run `setup` again from the folder, then `add` again for each server, with `--full` again if it had it: the mode is what the last `add` said.
-- **Out of a server:** `mirilla remove shop admin@203.0.113.7 -i KEY`. It checks that nothing is left. This takes out **the access of every computer**.
-- **Out of your computer:** `mirilla setup --remove`, after the servers. Your list of servers stays in `~/.config/mirilla`.
+- **Update:** `git pull`, run `setup` again from the folder, then `add` again for each server, with `--full` again if it had it (the mode is what the last `add` said) and with `--admin` again if it had that. A plain `setup` keeps and updates the administrator key and its service.
+- **Out of a server:** `mirilla remove shop admin@203.0.113.7 -i KEY`. It takes out both accounts and checks that nothing is left. This takes out **the access of every computer**.
+- **Out of your computer:** `mirilla setup --remove`, after the servers. It also takes out the administrator key, its service and the approvals. Your list of servers stays in `~/.config/mirilla`.
 - **Several computers** can use the same server; each runs its own `setup` and `add`.
-- **No TPM chip:** run `sudo MIRILLA_SEAL=host sh mirilla/skills/mirilla/local/setup.sh` instead of `setup`. It is weaker: whoever copies the whole disk can open the authority.
+- **No TPM chip:** run `sudo MIRILLA_SEAL=host sh mirilla/skills/mirilla/local/setup.sh` instead of `setup` (with `admin` at the end instead of `setup --admin`). It is weaker: whoever copies the whole disk can open the authority.
 
 ## When something fails
 
-[SKILL.md](skills/mirilla/SKILL.md#when-it-fails) explains the messages. If `add` says that the server refuses the certificate, look for `AllowUsers` or `AllowGroups` in its SSH settings and add `mirilla` to that list. **Never create an `AllowUsers` list only for this**: it would lock everybody else out.
+[SKILL.md](skills/mirilla/SKILL.md#when-it-fails) explains the messages. If `add` says that the server refuses the certificate, look for `AllowUsers` or `AllowGroups` in its SSH settings and add `mirilla` to that list (and `mirilla-admin` if you use `--admin`; `add --admin` warns when it is missing). Mirilla never edits those settings. **Never create an `AllowUsers` list only for this**: it would lock everybody else out.
 
 ## Tests
 
-`python3 -m unittest discover -s tests` runs everything in throwaway containers (Docker 28 or newer), with real OpenSSH, systemd and `sudo`, on Ubuntu 24.04, Ubuntu 26.04 and Debian 13; the server program also runs with the tools of Alpine. The containers have no TPM chip, so that part has no automatic test. Red Hat systems and SELinux are not tested.
+`python3 -m unittest discover -s tests` runs everything in throwaway containers (Docker 28 or newer), with real OpenSSH, systemd, `sudo` and polkit, on Ubuntu 24.04, Ubuntu 26.04 and Debian 13; the server programs also run with the tools of Alpine. The approval windows are stood in for, so their look has no automatic test. The containers have no TPM chip, so that part has no automatic test either. Red Hat systems and SELinux are not tested.
 
 ## Next
 
-- Actions that you wrote down on the server and that run only when you approve them, apart from the read-only account.
+- Actions that you wrote down on the server, with fixed choices, to approve without judging a new command each time.
 - Mac.
 - Your own questions for each server.
 

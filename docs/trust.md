@@ -18,9 +18,22 @@ To look at a server, no. To be sure the agent can *only* look, yes. Without some
 
 It opens no ports and leaves nothing running. Everything belongs to root, so the account cannot change it. `mirilla add NAME USER@HOST --show` prints the exact script without connecting.
 
+`add --admin`, which is off unless you ask for it, adds a second account that **can do anything as root**:
+
+| What | Why |
+| --- | --- |
+| The account `mirilla-admin`, without a password | Apart from the read-only one, which keeps its limit |
+| `/usr/local/sbin/mirilla-admin`, a few lines of `sh` | Writes the command in the server's log, and only then runs it as root |
+| `/var/lib/mirilla-admin`, with an access line | Accepts the administrator key of your computer, only for that program |
+| `/etc/sudoers.d/mirilla-admin` | Lets that account run any command as root without a password |
+
+`add NAME USER@HOST --admin --show` prints those changes and the whole script.
+
 ## What `setup` puts on your computer
 
 A copy of the tool in `/usr/local/lib/mirilla`, the command `/usr/local/bin/mirilla`, the sealed authority in `/etc/mirilla`, and a systemd service that signs certificates. They belong to root, so an agent working as you cannot change what `add` will install later.
+
+`setup --admin` also puts a second sealed key and the list of the servers you may change in `/etc/mirilla`, two more services that systemd starts on demand (one asks you and runs the command, one ends the approvals), and one polkit policy so your system can ask for your password.
 
 ## What stops what
 
@@ -30,9 +43,23 @@ A copy of the tool in `/usr/local/lib/mirilla`, the command `/usr/local/bin/miri
 | Something copies the credentials | They are throwaway keys with certificates that expire in five minutes; the authority's key is sealed |
 | The account tries to widen its access | Its program, access line and `sudo` rule belong to root |
 | Someone impersonates the server | Its identity is fixed when you add it, over the connection you already trust |
+| An agent asks to change something | With `--admin`, nothing runs until you read the whole command in a window and type your password. Without it, nothing can |
+| `add` changes a server while you are being asked | An approval is good only for the address and host keys you were shown |
 | You doubt what an agent did | Every question is in the server's log (`journalctl -t mirilla-gate`) and every certificate in yours (`mirilla log`) |
 
 ## What could go wrong
+
+With `--admin`, read-only means *read-only unless you approve a change*:
+
+- **The `docker` group goes around the approval.** If your user is in it, any of your programs is root on your computer and can use the administrator key without asking you. Leave the group, or use Docker without root, before you trust the approval.
+- **So do your administrator keys without a passphrase**, if an agent can reach them.
+- **The approval protects against an agent that asks for too much, not against malware** in your account: a hostile program could imitate a password window or watch what you type.
+- **What you approve runs whole, as root**: read it. Its output is not filtered for passwords, and root on the server can do anything, also clear its log.
+- **The 10 minutes are for the server, not for one agent.** Any program of your user can use them; `mirilla admin-stop` ends them.
+- **Closing the caller cuts the connection**, not always the command already started on the server. When the answer says it may have run, look before you repeat it.
+- **On a server whose `logger` is BusyBox's** (Alpine), a failure to reach the log cannot be noticed, so the command still runs; a missing `logger` does stop it. Installing `util-linux` there avoids this.
+
+Always:
 
 - **A flaw in `mirilla-gate`.** In basic mode it would reach what the account can read, which includes the system's log. In full mode it could reach root. This is why basic is the default: use full only where you need it.
 - **Private data in logs.** They can hold customer data, and whatever an agent reads reaches its AI provider. Recognisable passwords and tokens are hidden; this is a safety net, not a guarantee. A private key whose first line falls outside the lines asked for is not recognised. A log line that opens a key and never closes it hides the next 120 lines.
@@ -46,4 +73,4 @@ A copy of the tool in `/usr/local/lib/mirilla`, the command `/usr/local/bin/miri
 
 ## Leaving
 
-`mirilla remove NAME USER@HOST -i KEY` takes everything out and checks that the account, the group, the folder, the program and the rule are gone. Something with the same name that Mirilla did not make, such as another person's account, stays, and it tells you. An account named `mirilla` whose home is `/var/lib/mirilla` counts as ours. `mirilla setup --remove` does the same on your computer. The records already written in the logs stay.
+`mirilla remove NAME USER@HOST -i KEY` takes everything out, for both accounts, and checks that the account, the group, the folder, the program and the rule are gone. A file that an approved command left in `/var/lib/mirilla-admin` is reported, never deleted. Something with the same name that Mirilla did not make, such as another person's account, stays, and it tells you. An account named `mirilla` whose home is `/var/lib/mirilla` counts as ours. `mirilla setup --remove` does the same on your computer. The records already written in the logs stay.

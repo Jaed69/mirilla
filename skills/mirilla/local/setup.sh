@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run with sudo by "mirilla setup": installs a root-owned copy of mirilla and creates the certificate
-# authority of this computer. "setup.sh remove" takes all of it out again.
+# authority of this computer. "setup.sh remove" takes all of it out again. With "admin", or if it was there
+# already, also the administrator key and the service that asks before using it.
 set -eu
 umask 022
 export LC_ALL=C
@@ -9,13 +10,14 @@ etc=/etc/mirilla
 lib=/usr/local/lib/mirilla
 bin=/usr/local/bin/mirilla
 units=/etc/systemd/system
+policy=/usr/share/polkit-1/actions/io.github.jaed69.mirilla.policy
 work=
 cleanup() {
     if [ -n "$work" ]; then rm -rf "$work"; fi
     # Stopped between the two steps of the swap: the previous copy goes back.
     [ -d "$lib" ] || [ ! -d "$lib.old" ] || mv "$lib.old" "$lib"
     [ ! -d "$lib" ] || rm -rf "$lib.old"
-    rm -rf "$lib.new" "$etc/ca.cred.new"
+    rm -rf "$lib.new" "$etc/ca.cred.new" "$etc/admin.cred.new"
 }
 # The copy is made from files a program of the user can edit: only plain files in plain folders are taken, so
 # a link cannot put a file that only root may read into a copy that everyone reads.
@@ -40,45 +42,63 @@ ours() { [ -L "$bin" ] && [ "$(readlink "$bin")" = "$lib/mirilla" ]; }
 # Everything but the user's list of servers, in ~/.config/mirilla. Then look, and say what would not go.
 remove() {
     [ "$(id -u)" = 0 ] || { echo "mirilla: run it through mirilla setup --remove" >&2; exit 1; }
-    systemctl disable --now mirilla-ca.socket 2>/dev/null || true
-    systemctl stop 'mirilla-ca@*' 2>/dev/null || true
+    had_admin=
+    [ ! -e "$etc/admin.cred" ] || had_admin=1
+    # One at a time: systemctl does nothing for any of them if one is missing.
+    for socket in mirilla-ca mirilla-admin mirilla-admin-stop; do
+        systemctl disable --now "$socket.socket" 2>/dev/null || true
+        systemctl stop "$socket@*" 2>/dev/null || true
+    done
     if ours; then rm -f "$bin"; fi
     for path in "$units"/mirilla-ca* "$units"/*.wants/mirilla-ca* /run/mirilla-ca.sock /dev/shm/mirilla.* \
-        "$etc" "$lib" "$lib.new" "$lib.old"; do
+        "$units"/mirilla-admin* "$units"/*.wants/mirilla-admin* /run/mirilla-admin.sock /run/mirilla-admin-stop.sock \
+        /run/mirilla-admin "$policy" "$etc" "$lib" "$lib.new" "$lib.old"; do
         rm -rf "$path" 2>/dev/null || true
     done
     systemctl daemon-reload
-    systemctl reset-failed 'mirilla-ca*' 2>/dev/null || true
+    systemctl reset-failed 'mirilla-ca*' 'mirilla-admin*' 2>/dev/null || true
     left=
     for path in "$units"/mirilla-ca* "$units"/*.wants/mirilla-ca* /run/mirilla-ca.sock /dev/shm/mirilla.* \
-        "$etc" "$lib" "$lib.new" "$lib.old"; do
+        "$units"/mirilla-admin* "$units"/*.wants/mirilla-admin* /run/mirilla-admin.sock /run/mirilla-admin-stop.sock \
+        /run/mirilla-admin "$policy" "$etc" "$lib" "$lib.new" "$lib.old"; do
         if [ -e "$path" ] || [ -L "$path" ]; then echo "mirilla: still there: $path" >&2; left=1; fi
     done
     if ours; then echo "mirilla: still there: $bin" >&2; left=1; fi
-    for unit in $(systemctl list-units --all --plain --no-legend 'mirilla-ca*' | awk '{ print $1 }'); do
+    for unit in $(systemctl list-units --all --plain --no-legend 'mirilla-ca*' 'mirilla-admin*' | awk '{ print $1 }'); do
         echo "mirilla: still there: the unit $unit" >&2; left=1
     done
     [ -z "$left" ] || { echo "mirilla: this computer is not clean; take out what is listed above" >&2; exit 4; }
     echo "mirilla: removed from this computer; checked that nothing is left"
     echo "mirilla: the sealed key of its authority is destroyed too: nothing can sign with it again"
+    [ -z "$had_admin" ] || echo "mirilla: the administrator key is destroyed too, and every approval ended"
     echo "mirilla: your list of servers stays in ~/.config/mirilla, and the servers keep their access until" \
         "mirilla remove NAME USER@HOST (run it from the downloaded copy)"
 }
 
 case ${1:-} in
-    '') ;;
+    ''|admin) ;;
     remove) remove; exit 0 ;;
-    *) echo "mirilla: setup.sh takes nothing, or remove" >&2; exit 2 ;;
+    *) echo "mirilla: setup.sh takes nothing, admin, or remove" >&2; exit 2 ;;
 esac
+admin=
+if [ "${1:-}" = admin ] || [ -e "$etc/admin.cred" ]; then admin=1; fi
 
 user=${SUDO_USER:?run it through mirilla setup}
 if { [ -e "$bin" ] || [ -L "$bin" ]; } && ! ours; then
     echo "mirilla: $bin is not ours; move it away and run setup again" >&2
     exit 3
 fi
+if [ -n "$admin" ]; then
+    for tool in pkcheck zenity notify-send; do
+        command -v "$tool" >/dev/null || { echo "mirilla: administrator access needs $tool to ask you" >&2; exit 3; }
+    done
+fi
 src=$(cd "$here/.." && pwd -P)
-programs='mirilla local/ca-sign server/mirilla-gate'
-texts='SKILL.md local/setup.sh local/mirilla-ca.socket local/mirilla-ca@.service server/install.sh server/uninstall.sh'
+programs='mirilla local/ca-sign local/admin-run server/mirilla-gate'
+texts='SKILL.md local/setup.sh local/register.sh local/mirilla-ca.socket local/mirilla-ca@.service
+    local/mirilla-admin.socket local/mirilla-admin@.service local/mirilla-admin-stop.socket
+    local/mirilla-admin-stop@.service local/io.github.jaed69.mirilla.policy server/install.sh server/admin-install.sh
+    server/uninstall.sh'
 plain -d "$src/local"
 plain -d "$src/server"
 for file in $programs $texts; do plain -f "$src/$file"; done
@@ -94,33 +114,49 @@ copy 755 $programs
 # shellcheck disable=SC2086
 copy 644 $texts
 mkdir -p "$etc" /usr/local/bin
-# A replaced board or a reset chip leaves an authority that can no longer be opened.
-lost=
-if [ -e "$etc/ca.cred" ] && ! systemd-creds decrypt --name=ca "$etc/ca.cred" - >/dev/null 2>&1; then lost=1; fi
-if [ ! -e "$etc/ca.cred" ] || [ -n "$lost" ]; then
+# key NAME WHAT WHICH: a key sealed to this computer, made once.
+key() {
+    # A replaced board or a reset chip leaves a key that can no longer be opened.
+    lost=
+    if [ -e "$etc/$1.cred" ] && ! systemd-creds decrypt --name="$1" "$etc/$1.cred" - >/dev/null 2>&1; then lost=1; fi
+    if [ -e "$etc/$1.cred" ] && [ -z "$lost" ]; then return; fi
     work=$(mktemp -d /dev/shm/mirilla.XXXXXX)  # memory only: the open key never touches the disk
-    ssh-keygen -q -t ed25519 -N '' -C mirilla-ca -f "$work/ca"
+    ssh-keygen -q -t ed25519 -N '' -C "mirilla-$1" -f "$work/$1"
     # Sealed to the security chip (TPM) and to this system; not to boot measurements, which updates change.
-    systemd-creds encrypt --name=ca --with-key="${MIRILLA_SEAL:-host+tpm2}" --tpm2-pcrs= "$work/ca" "$etc/ca.cred.new"
-    chmod 600 "$etc/ca.cred.new"
-    install -m 644 "$work/ca.pub" "$etc/ca.pub"
-    [ -z "$lost" ] || mv "$etc/ca.cred" "$etc/ca.cred.old"
-    mv "$etc/ca.cred.new" "$etc/ca.cred"
-    [ -z "$lost" ] || echo "mirilla: this computer could not open its authority (kept as $etc/ca.cred.old), so it" \
-        "made a new one: run mirilla add again for every server" >&2
-fi
+    systemd-creds encrypt --name="$1" --with-key="${MIRILLA_SEAL:-host+tpm2}" --tpm2-pcrs= "$work/$1" "$etc/$1.cred.new"
+    chmod 600 "$etc/$1.cred.new"
+    install -m 644 "$work/$1.pub" "$etc/$1.pub"
+    rm -rf "$work"
+    [ -z "$lost" ] || mv "$etc/$1.cred" "$etc/$1.cred.old"
+    mv "$etc/$1.cred.new" "$etc/$1.cred"
+    [ -z "$lost" ] || echo "mirilla: this computer could not open its $2 (kept as $etc/$1.cred.old), so it" \
+        "made a new one: run mirilla add again for every server$3" >&2
+}
+key ca authority ""
+[ -z "$admin" ] || key admin "administrator key" " that has --admin"
 [ ! -d "$lib" ] || mv "$lib" "$lib.old"
 mv "$lib.new" "$lib" || { mv "$lib.old" "$lib"; exit 1; }
 rm -rf "$lib.old"
 ln -sfn "$lib/mirilla" "$bin"
-sed "s/@USER@/$user/" "$lib/local/mirilla-ca.socket" > "$units/mirilla-ca.socket"
-install -m 644 "$lib/local/mirilla-ca@.service" "$units/mirilla-ca@.service"
-systemctl daemon-reload
-systemctl enable mirilla-ca.socket
-# Several setups in a row would reach systemd's limit of starts and leave the authority down.
-systemctl reset-failed mirilla-ca.socket 2>/dev/null || true
-systemctl restart mirilla-ca.socket
+# socket NAME: install its two units and start it.
+socket() {
+    sed "s/@USER@/$user/" "$lib/local/$1.socket" > "$units/$1.socket"
+    install -m 644 "$lib/local/$1@.service" "$units/$1@.service"
+    systemctl daemon-reload
+    systemctl enable "$1.socket"
+    # Several setups in a row would reach systemd's limit of starts and leave the service down.
+    systemctl reset-failed "$1.socket" 2>/dev/null || true
+    systemctl restart "$1.socket"
+}
+socket mirilla-ca
+if [ -n "$admin" ]; then
+    install -D -m 644 "$lib/local/io.github.jaed69.mirilla.policy" "$policy"
+    socket mirilla-admin
+    socket mirilla-admin-stop
+fi
 case " $(id -nG "$user") " in
     *" docker "*) echo "mirilla: warning: $user is in the docker group: any program of that user is root on this" \
-        "computer and could copy the authority, though it would still only get the read-only questions" >&2 ;;
+        "computer and could copy the authority, though it would still only get the read-only questions" >&2
+        [ -z "$admin" ] || echo "mirilla: WARNING: that includes the administrator key: such a program could use it" \
+            "WITHOUT asking you. Take $user out of the docker group for the approval to be a real barrier" >&2 ;;
 esac

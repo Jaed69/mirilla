@@ -1,0 +1,12 @@
+[Unit]
+Description=End the approvals to run commands as root on servers
+
+# Apart from the other socket, so requests that fill that one cannot keep the user from stopping them.
+[Socket]
+ListenStream=/run/mirilla-admin-stop.sock
+SocketUser=@USER@
+SocketMode=0600
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

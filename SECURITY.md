@@ -4,11 +4,16 @@ Report a problem in private: **Security → Report a vulnerability** in this rep
 
 Only the latest version of `main` gets fixes. After an update, run `mirilla setup` and `mirilla add` again.
 
+Mirilla is read-only unless the user approves a change (`--admin`, off by default).
+
 These count as security problems:
 
 - changing anything on a server, or running something outside the fixed list, through the `mirilla` account;
 - getting a certificate for another account, or one valid for longer than five minutes;
-- reading the key of the certificate authority without being root;
+- running a command as root on a server without the password of the user, except inside the 10 minutes the user approved;
+- a command whose windows show something else than what runs, or that runs on another server than the one shown;
+- an approved command that leaves no trace in the server's log;
+- reading the key of the certificate authority, or the administrator key, without being root;
 - a question that leaves no trace in the server's log, except where the answer says so;
 - a common shape of password or token that the logs show unhidden (use an invented one in the report).
 

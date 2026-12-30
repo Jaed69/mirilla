@@ -6,7 +6,7 @@
     {
       "name": "mirilla",
       "source": "./",
-      "description": "Look at your Linux servers over SSH: read-only, no keys, five-minute certificates."
+      "description": "Look at your Linux servers over SSH: read-only unless you approve a change, no keys, five-minute certificates."
     }
   ]
 }

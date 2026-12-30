@@ -1,5 +1,7 @@
 #!/usr/bin/python3 -I
-"""mirilla: let any agent look at the user's servers by name, without keys and without being able to change them."""
+"""mirilla: let any agent look at the user's servers by name, without keys and without being able to change them.
+
+What changes a server goes through "admin", which runs nothing until the user approves it with his password."""
 
 import argparse
 import base64
@@ -20,15 +22,22 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 # The root-owned copy that "mirilla setup" makes, and what it holds.
 INSTALLED = "/usr/local/lib/mirilla"
 COPIED = ("mirilla", "SKILL.md", "local/setup.sh", "local/ca-sign", "local/mirilla-ca.socket",
-          "local/mirilla-ca@.service", "server/install.sh", "server/mirilla-gate", "server/uninstall.sh")
+          "local/mirilla-ca@.service", "local/admin-run", "local/register.sh", "local/mirilla-admin.socket",
+          "local/mirilla-admin@.service", "local/mirilla-admin-stop.socket", "local/mirilla-admin-stop@.service",
+          "local/io.github.jaed69.mirilla.policy", "server/install.sh", "server/admin-install.sh",
+          "server/mirilla-gate", "server/uninstall.sh")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "mirilla")
 SERVERS, KNOWN = os.path.join(CONFIG, "servers.json"), os.path.join(CONFIG, "known_hosts")
 CA_SOCKET = "/run/mirilla-ca.sock"
 CA_PUBLIC = "/etc/mirilla/ca.pub"
+ADMIN_SOCKET = "/run/mirilla-admin.sock"
+STOP_SOCKET = "/run/mirilla-admin-stop.sock"
+ADMIN_PUBLIC = "/etc/mirilla/admin.pub"
+ADMIN_LIST = "/etc/mirilla/admin"
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 WORD = re.compile(r"[A-Za-z0-9_.@:-]+")
-COMMANDS = ("setup", "add", "remove", "list", "log", "mcp", "demo")
+COMMANDS = ("setup", "add", "remove", "list", "log", "mcp", "demo", "admin", "admin-stop")
 RESERVED = COMMANDS + ("all",)  # no server takes these names
 AT_ONCE = 8  # servers asked at the same time
 PROTOCOLS = ("2024-11-05", "2025-06-18", "2025-11-25")  # of MCP, the latest last; 2025-03-26 asks for batches
@@ -457,13 +466,69 @@ def use_installed_copy(argv):
     os.execv(sys.executable, [sys.executable, "-I", installed, *argv])
 
 
+def register(*words, **options):
+    if subprocess.run(["sudo", "sh", os.path.join(HERE, "local", "register.sh"), *words], text=True,
+                      **options).returncode:
+        raise Failed("root's list of servers on this computer was not changed; see the message above")
+
+
+def administer(path, **asked):
+    """Ask the local service, which asks the user. Gives the exit code of the command."""
+    started = []
+    try:
+        return exchange(path, asked, started)
+    except (ConnectionError, ValueError):  # ValueError: a line cut in the middle
+        if started:
+            raise Failed("the answer was cut, so it may have run or not; see mirilla log") from None
+        nothing = "the approvals were not ended" if path == STOP_SOCKET else "nothing was run"
+        raise Failed(f"the service on this computer did not start, so {nothing}; try again or see mirilla log") from None
+
+
+def exchange(path, asked, started):
+    with socket.socket(socket.AF_UNIX) as service:
+        try:
+            service.connect(path)
+        except OSError as exc:
+            raise Failed(f"administrator access is not ready on this computer ({exc.strerror}); "
+                         "the user runs mirilla setup --admin once") from None
+        service.sendall(json.dumps(asked).encode() + b"\n")
+        with service.makefile("rb") as answers:
+            for line in answers:
+                message = json.loads(line)
+                if "started" in message:
+                    started.append(True)
+                if "refused" in message:
+                    raise Failed(message["refused"])
+                if "exit" in message:
+                    return message["exit"]
+                for part, stream in (("out", sys.stdout.buffer), ("err", sys.stderr.buffer)):
+                    if part in message:
+                        stream.write(base64.b64decode(message[part]))
+                        stream.flush()
+    raise ConnectionError
+
+
+def cmd_admin(args):
+    code = administer(ADMIN_SOCKET, server=args.name, why=args.why, command=args.shell)
+    if code == 255:
+        print("mirilla: 255 can mean that the connection failed or was lost, so the command may have run or not; "
+              "look at the server before you repeat it", file=sys.stderr)
+    return code
+
+
+def cmd_admin_stop(args):
+    administer(STOP_SOCKET)
+    print("every approval ended; the next command asks again")
+    return 0
+
+
 def cmd_setup(args):
     script = os.path.join(HERE, "local", "setup.sh")
     if args.remove:
         if subprocess.run(["sudo", "sh", script, "remove"]).returncode:
             raise Failed("this computer is not clean; see the message above")
         return 0
-    if subprocess.run(["sudo", "sh", script]).returncode:
+    if subprocess.run(["sudo", "sh", script, *(["admin"] if args.admin else [])]).returncode:
         raise Failed("this computer was not prepared; see the message above")
     with tempfile.TemporaryDirectory(prefix="mirilla-", dir=RUNTIME) as folder:
         certificate(folder, "setup")
@@ -484,13 +549,21 @@ def verdict(outside, check):
     return ""
 
 
-def install_script(full, authority, tag):
-    """What "add" runs as root on the server."""
+def install_script(full, authority, tag, admin=None):
+    """What "add" runs as root on the server. admin: the administrator key and its tag, with --admin."""
     script = read(HERE, "server", "install.sh")
     for mark, value in (("@MODE@", "full" if full else "basic"), ("@CA@", f"{authority} {tag}"), ("@KEY@", authority),
                         ("@TAG@", tag), ("@AUDIT@", read(HERE, "server", "mirilla-gate").rstrip("\n"))):
         script = script.replace(mark, value)
-    return script
+    if not admin:
+        return script
+    key, tag = admin
+    extra = read(HERE, "server", "admin-install.sh")
+    for mark, value in (("@ADMIN@", f"{key} {tag}"), ("@ADMINKEY@", key), ("@ADMINTAG@", tag)):
+        extra = extra.replace(mark, value)
+    # What the second part must refuse stops it before the first changes anything; then each runs apart, so each
+    # cleans only what it leaves.
+    return f"set -e\nadmin() {{\n{extra}}}\n(check_only=1; admin)\n(\n{script})\n(admin)\n"
 
 
 def show(args, script):
@@ -509,12 +582,30 @@ def show(args, script):
     else:
         changes += ["group: the account joins systemd-journal, if the server has it, to read the system's log",
                     "no sudo rule: nothing runs as root for a question (one from an earlier add is removed)"]
+    if args.admin:
+        changes += [
+            "account mirilla-admin: a second system account with no password, for the commands you approve",
+            "folder /var/lib/mirilla-admin: owned by root, with its access line",
+            "program /usr/local/sbin/mirilla-admin: writes the command in the server's log, then runs it as root",
+            "sudo rule /etc/sudoers.d/mirilla-admin: that account may run ANY command as root",
+            "access line: the administrator key of this computer, which only runs after you approve with your "
+            "password, may use that program and nothing else",
+            f"on this computer: the server's address and host keys join root's list, /etc/mirilla/admin/{args.name}"]
     changes += ["opens no ports, leaves nothing running"]
-    print(f"mirilla add would change this on {args.target} ({'full' if args.full else 'basic'} mode):")
+    mode = ("full" if args.full else "basic") + " mode" + (", with administrator access" if args.admin else "")
+    print(f"mirilla add would change this on {args.target} ({mode}):")
     print("".join(f"- {change}\n" for change in changes))
     print(f"To take it all out: {shlex.join(['mirilla', 'remove', *how])}")
     print("Nothing was touched and no connection was made. The script that would run as root:\n")
     sys.stdout.write(script)
+
+
+def moved(name, address):
+    """Root's list must not keep an old address: questions and commands would reach different servers."""
+    try:
+        return read(ADMIN_LIST, name).split()[1:3] != [address["host"], str(address["port"])]
+    except FileNotFoundError:
+        return False
 
 
 def cmd_add(args):
@@ -527,12 +618,28 @@ def cmd_add(args):
             raise Failed("run mirilla setup first") from None
         authority = "(made by mirilla setup)"
     # The server keeps one line per computer, told apart by this name.
-    tag = "mirilla-ca@" + re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname())
-    script = install_script(args.full, authority, tag)
+    computer = re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname())
+    admin = None
+    if args.admin:
+        try:
+            admin = " ".join(read(ADMIN_PUBLIC).split()[:2]), "mirilla-admin@" + computer
+        except FileNotFoundError:
+            if not args.show:
+                raise Failed("run mirilla setup --admin first") from None
+            admin = "(made by mirilla setup --admin)", "mirilla-admin@" + computer
+    script = install_script(args.full, authority, "mirilla-ca@" + computer, admin)
     if args.show:
         show(args, script)
         return 0
     address, keys = as_administrator(args, script)
+    if args.admin:
+        try:
+            register("add", args.name, address["host"], str(address["port"]), input="".join(key + "\n" for key in keys))
+        except Failed as exc:
+            raise Failed(f"{exc}. The server did change: run the same add again, or mirilla remove") from None
+    elif moved(args.name, address):
+        register("remove", args.name)
+        print(f"{args.name} has another address, so its administrator access ended here; add it again with --admin")
     save({**servers(), args.name: address}, args.name, keys)
     if ask(args.name, ["status"]).returncode == 255:  # ssh's own failure; a part of the answer may fail alone
         raise Failed("installed, but the server refuses the certificate; look for AllowUsers, AllowGroups or "
@@ -543,12 +650,16 @@ def cmd_add(args):
     mode = "full mode: the questions marked [full] run as root" if args.full else (
         "basic mode: nothing runs as root; add --full allows the rest")
     print(f"\n{args.name} is ready ({mode}): mirilla {args.name} help")
+    if args.admin:
+        print(f"try the approval: mirilla admin {args.name} --why 'first test' 'id -u'")
     return 0
 
 
 def cmd_remove(args):
     # Also for a name that is not registered: an add may have failed halfway.
     as_administrator(args, read(HERE, "server", "uninstall.sh"))
+    if os.path.exists(os.path.join(ADMIN_LIST, args.name)):
+        register("remove", args.name)
     everyone = servers()
     everyone.pop(args.name, None)
     save(everyone, args.name)
@@ -566,7 +677,8 @@ def cmd_list(args):
 
 def cmd_log(args):
     # By unit, which only systemd sets: failures show, and no program can write entries here with logger.
-    return subprocess.run(["journalctl", "--no-pager", "-u", "mirilla-ca@*", "-n", "100", "-o", "short-iso"]).returncode
+    return subprocess.run(["journalctl", "--no-pager", "-u", "mirilla-ca@*", "-u", "mirilla-admin@*",
+                           "-u", "mirilla-admin-stop@*", "-n", "100", "-o", "short-iso"]).returncode
 
 
 def main(argv):
@@ -579,18 +691,26 @@ def main(argv):
     if as_json:
         raise Failed("--json goes with servers and a question: mirilla --json NAMES QUESTION")
     parser = argparse.ArgumentParser(
-        prog="mirilla", description="Look at your servers by name, without keys and without changing them.",
+        prog="mirilla", description="Look at your servers by name, without keys. Changing one takes your password.",
         usage="mirilla [--json] NAME[,NAME...]|all QUESTION [WORD...]\n       mirilla COMMAND ...",
         epilog="mirilla NAME help shows what a server answers, e.g. mirilla NAME status. --json gives one JSON "
                "array with an entry for each server.")
     # prog, or older Pythons would repeat the usage above in the help of each command.
     sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True, prog="mirilla")
     sub.add_parser("list", help="the servers").set_defaults(func=cmd_list)
-    sub.add_parser("log", help="certificates given lately").set_defaults(func=cmd_log)
+    sub.add_parser("log", help="certificates given and commands approved lately").set_defaults(func=cmd_log)
+    p = sub.add_parser("admin", help="run a command as root on a server, if the user approves it with his password")
+    p.add_argument("name")
+    p.add_argument("--why", required=True, help="one line the user reads before deciding")
+    p.add_argument("shell", metavar="COMMAND", help="one quoted text for sh, e.g. 'systemctl restart web'")
+    p.set_defaults(func=cmd_admin)
+    sub.add_parser("admin-stop", help="end every 10-minute approval now").set_defaults(func=cmd_admin_stop)
     sub.add_parser("mcp", help="an MCP server over stdio, for agents: list_servers and look").set_defaults(func=cmd_mcp)
     sub.add_parser("demo", help="try it on a throwaway server in Docker, with no setup").set_defaults(func=cmd_demo)
     p = sub.add_parser("setup", help="[user] prepare this computer, once; --remove takes mirilla out of it")
-    p.add_argument("--remove", action="store_true", help="take mirilla out of this computer and check")
+    what = p.add_mutually_exclusive_group()
+    what.add_argument("--remove", action="store_true", help="take mirilla out of this computer and check")
+    what.add_argument("--admin", action="store_true", help="also prepare commands as root, each approved by you")
     p.set_defaults(func=cmd_setup)
     for command, func, text in (("add", cmd_add, "[user] add or update a server, with your administrator access"),
                                 ("remove", cmd_remove, "[user] take the agents' access out of a server")):
@@ -602,6 +722,7 @@ def main(argv):
         if command == "add":
             p.add_argument("--full", action="store_true",
                            help="let the questions that need administrator rights run as root, through one sudo rule")
+            p.add_argument("--admin", action="store_true", help="also allow commands as root, each approved by you")
             p.add_argument("--show", action="store_true", help="print what would change, and touch nothing")
         p.set_defaults(func=func)
     args = parser.parse_args(argv)

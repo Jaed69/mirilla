@@ -1,0 +1,12 @@
+[Unit]
+Description=Commands as root on a server, each approved by the user
+
+[Socket]
+ListenStream=/run/mirilla-admin.sock
+SocketUser=@USER@
+SocketMode=0600
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

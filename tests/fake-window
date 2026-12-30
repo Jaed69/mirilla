@@ -1,0 +1,14 @@
+#!/bin/sh
+# Stands in for zenity and notify-send. /tmp/answer holds what the user picks: once, window, deny, slow or stop.
+case $0 in
+    *notify-send) echo "$*" >> /tmp/notified; exit 0 ;;
+esac
+id -un > /tmp/window
+cat >> /tmp/window
+case $(cat /tmp/answer) in
+    once) exit 0 ;;
+    window) echo "Anything for 10 minutes"; exit 1 ;;
+    slow) sleep 4; exit 0 ;;
+    stop) sleep 4; echo "Anything for 10 minutes"; exit 1 ;;
+    *) exit 1 ;;
+esac

@@ -1,0 +1,29 @@
+[Unit]
+Description=Run one approved command as root on a server
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/mirilla/local/admin-run
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mirilla-admin
+LoadCredentialEncrypted=admin:/etc/mirilla/admin.cred
+RuntimeDirectory=mirilla-admin
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+RuntimeMaxSec=2200
+Environment=LC_ALL=C.UTF-8
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+LimitCORE=0

@@ -1,0 +1,25 @@
+[Unit]
+Description=End the approvals to run commands as root on servers
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/mirilla/local/admin-run stop
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mirilla-admin
+RuntimeDirectory=mirilla-admin
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+RuntimeMaxSec=20
+Environment=LC_ALL=C.UTF-8
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+LimitCORE=0

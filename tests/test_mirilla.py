@@ -42,7 +42,10 @@ LIB = "/usr/local/lib/mirilla"
 # What setup copies there, all of it owned by root, with these modes.
 COPY = {"": 755, "SKILL.md": 644, "local": 755, "local/ca-sign": 755, "local/mirilla-ca.socket": 644,
         "local/mirilla-ca@.service": 644, "local/setup.sh": 644, "mirilla": 755, "server": 755, "server/install.sh": 644,
-        "server/mirilla-gate": 755, "server/uninstall.sh": 644}
+        "server/mirilla-gate": 755, "server/uninstall.sh": 644, "server/admin-install.sh": 644, "local/admin-run": 755,
+        "local/register.sh": 644, "local/mirilla-admin.socket": 644, "local/mirilla-admin@.service": 644,
+        "local/mirilla-admin-stop.socket": 644, "local/mirilla-admin-stop@.service": 644,
+        "local/io.github.jaed69.mirilla.policy": 644}
 RULE = "mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate\n"
 FULL_ONLY = (["containers"], ["container", "web"], ["container-logs", "web"], ["usage"], ["firewall"], ["ssh-config"],
              ["deleted-files"])
@@ -1444,7 +1447,7 @@ EOF
                 self.assertIn("mirilla: still there: the group mirilla, which others are in: ana\n", done.stderr)
 
     def test_names_that_are_words_of_mirilla(self):
-        for name in ("all", "mcp", "demo", "add", "remove", "setup", "list", "log"):
+        for name in ("all", "mcp", "demo", "add", "remove", "setup", "list", "log", "admin", "admin-stop"):
             with self.subTest(name):
                 done = agent("add", name, "admin@server")
                 self.assertEqual((done.returncode, done.stdout), (1, ""))
