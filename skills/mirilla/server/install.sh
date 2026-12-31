@@ -27,6 +27,9 @@ our_folder() {
         { [ -e "$home/slot1" ] || grep -qs /usr/local/sbin/mirilla-gate "$keys" ||
             [ -z "$(find "$home" -mindepth 1 ! -path "$home/.ssh")" ]; }
 }
+# Ours: a program with the line that every version of mirilla's has.
+program=/usr/local/sbin/mirilla-gate
+our_program() { [ -f "$program" ] && [ ! -L "$program" ] && grep -q '^# mirilla-gate: the only program' "$program"; }
 # What is already there under our names must be ours, or nothing at all is changed.
 refuse() { echo "mirilla: $1; nothing was changed" >&2; exit 3; }
 if id mirilla >/dev/null 2>&1; then
@@ -36,6 +39,7 @@ else
     if [ -e "$home" ] || [ -L "$home" ]; then our_folder || refuse "$home already holds something else"; fi
 fi
 if [ -e "$sudoers" ] || [ -L "$sudoers" ]; then our_rule || refuse "$sudoers holds another rule"; fi
+if [ -e "$program" ] || [ -L "$program" ]; then our_program || refuse "$program is not mirilla's"; fi
 # Nothing half made stays behind, also when a step fails.
 trap 'rm -f "$new" "$keys.new" "$rule"' EXIT
 trap 'exit 1' HUP INT TERM

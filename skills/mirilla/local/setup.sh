@@ -88,14 +88,21 @@ if { [ -e "$bin" ] || [ -L "$bin" ]; } && ! ours; then
     echo "mirilla: $bin is not ours; move it away and run setup again" >&2
     exit 3
 fi
+# A plain setup must still update the read-only part where the programs that ask are gone.
+kept=
 if [ -n "$admin" ]; then
     for tool in pkcheck zenity notify-send; do
-        command -v "$tool" >/dev/null || { echo "mirilla: administrator access needs $tool to ask you" >&2; exit 3; }
+        command -v "$tool" >/dev/null && continue
+        [ "${1:-}" != admin ] || { echo "mirilla: administrator access needs $tool to ask you" >&2; exit 3; }
+        echo "mirilla: warning: administrator access needs $tool to ask you; it stays as it was, and the rest is" \
+            "updated. Install $tool and run mirilla setup --admin" >&2
+        admin='' kept=1
+        break
     done
 fi
 src=$(cd "$here/.." && pwd -P)
 programs='mirilla local/ca-sign local/admin-run server/mirilla-gate'
-texts='SKILL.md local/setup.sh local/register.sh local/mirilla-ca.socket local/mirilla-ca@.service
+texts='SKILL.md watch local/notify.py local/setup.sh local/register.sh local/mirilla-ca.socket local/mirilla-ca@.service
     local/mirilla-admin.socket local/mirilla-admin@.service local/mirilla-admin-stop.socket
     local/mirilla-admin-stop@.service local/io.github.jaed69.mirilla.policy server/install.sh server/admin-install.sh
     server/uninstall.sh'
@@ -113,6 +120,12 @@ install -d -m 755 "$lib.new" "$lib.new/local" "$lib.new/server"
 copy 755 $programs
 # shellcheck disable=SC2086
 copy 644 $texts
+if [ -n "$kept" ]; then  # the administrator programs stay as they were: from our own copy, which is root's
+    for file in local/admin-run local/register.sh local/mirilla-admin.socket local/mirilla-admin@.service \
+        local/mirilla-admin-stop.socket local/mirilla-admin-stop@.service local/io.github.jaed69.mirilla.policy; do
+        [ ! -f "$lib/$file" ] || cp -p "$lib/$file" "$lib.new/$file"
+    done
+fi
 mkdir -p "$etc" /usr/local/bin
 # key NAME WHAT WHICH: a key sealed to this computer, made once.
 key() {
@@ -157,6 +170,6 @@ fi
 case " $(id -nG "$user") " in
     *" docker "*) echo "mirilla: warning: $user is in the docker group: any program of that user is root on this" \
         "computer and could copy the authority, though it would still only get the read-only questions" >&2
-        [ -z "$admin" ] || echo "mirilla: WARNING: that includes the administrator key: such a program could use it" \
+        [ -z "$admin$kept" ] || echo "mirilla: WARNING: that includes the administrator key: such a program could use it" \
             "WITHOUT asking you. Take $user out of the docker group for the approval to be a real barrier" >&2 ;;
 esac

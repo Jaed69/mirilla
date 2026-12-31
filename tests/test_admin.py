@@ -3,6 +3,7 @@
 import base64
 import re
 import subprocess
+import threading
 import time
 import unittest
 
@@ -102,7 +103,7 @@ class Admin(unittest.TestCase):
         done = self.ask("id -un; echo bad >&2\nexit 7", why="see who I am")
         self.assertEqual((done.returncode, done.stdout, done.stderr), (7, "root\n", "bad\n"), self.seen("asked"))
         window = self.seen("window")
-        self.assertTrue(window.startswith("dev\nAn agent asks to run this AS ROOT on box (server)."), window)
+        self.assertTrue(window.startswith("dev\nAn agent asks to run this AS ROOT on box (server, port 22)."), window)
         self.assertIn("Why, in its own words: see who I am\n", window)
         self.assertTrue(window.endswith("Command: 2 lines, 27 characters. Read it to the end.\n\n"
                                         "id -un; echo bad >&2\nexit 7\n"), window)
@@ -336,6 +337,215 @@ class Admin(unittest.TestCase):
         self.assertIn("cancel if you did not read it whole", self.seen("asked"))
         self.assertIn(long, self.seen("window"))
 
+    def log(self, *words):
+        time.sleep(1)
+        return root(PC, " ".join(["/opt/mirilla/mirilla", "log", *words])).stdout
+
+    def test_the_notification_keeps_backslashes_and_says_when_it_cannot_be_shown(self):  # S16
+        self.assertEqual(self.ask("true", answer="window").returncode, 0)
+        self.assertEqual(agent("admin", "box", "--why", "x", "echo 'a\\tb'").returncode, 0)
+        # notify-send reads escapes in a text: doubled, the notification shows exactly what runs.
+        self.assertIn("Running as root on box echo 'a\\\\tb'\n", self.seen("notified"))
+        self.assertNotIn("could not be shown", self.log().split("a\\\\tb")[-1])
+        root(PC, "cp -p /usr/bin/notify-send /root/notify-send; printf '#!/bin/sh\\nexit 1\\n' > /usr/bin/notify-send")
+        try:
+            done = agent("admin", "box", "--why", "x", "echo unseen")
+        finally:
+            root(PC, "cp -p /root/notify-send /usr/bin/notify-send")
+        self.assertEqual((done.returncode, done.stdout), (0, "unseen\n"), done.stderr)
+        self.assertIn("the notification of this command on box could not be shown", self.log().split("echo unseen")[-1])
+
+    def test_every_refused_request_is_in_the_log(self):  # S16
+        for name, why, command in (("other", "x", "echo not-registered"), ("box", "x\ny", "echo bad-why"),
+                                   ("box", "x", "echo bad\tcharacter"), ("../ca", "x", "echo bad-name"),
+                                   ("box", "x", "echo " + "z" * 5000)):
+            self.assertEqual(agent("admin", name, "--why", why, command).returncode, 1)
+        log = self.log()
+        for line in ('refused on other: "echo not-registered": no administrator access to other',
+                     'refused on box: "echo bad-why": say why in one line',
+                     'refused on box: "echo bad\\tcharacter": the command has characters',
+                     'refused on "../ca": "echo bad-name": the name of the server is not valid',
+                     'refused on box: "echo ' + "z" * 295 + '": the command takes'):
+            self.assertIn(line, log)
+
+    def test_the_log_keeps_the_commands_apart_from_the_questions(self):  # S16
+        self.assertEqual(self.ask("echo kept-approval").returncode, 0)
+        # Many more lines of the certificate authority than the log shows.
+        dev("python3", "-c", "import socket\nfor n in range(120):\n s = socket.socket(socket.AF_UNIX)\n"
+                             " s.connect('/run/mirilla-ca.sock'); s.sendall(b'x y z\\n'); s.recv(9); s.close()")
+        log = self.log()
+        self.assertTrue(log.startswith("## certificates\n"), log[:200])
+        certificates, commands = log.split("## commands as root\n")
+        self.assertIn("refused: key type", certificates)
+        self.assertNotIn("kept-approval", certificates)
+        self.assertGreaterEqual(len(certificates.splitlines()), 101)
+        self.assertIn('"echo kept-approval"', commands)
+        only = self.log("--admin")
+        self.assertTrue(only.startswith("## refused commands\n"), only[:200])
+        self.assertIn('"echo kept-approval"', only)
+        self.assertNotIn("refused: key type", only)
+        self.assertNotIn("## certificates", only)
+        # Nor do many refusals push it out. The last lines go last, as in the rest of the log.
+        self.hold(110, "/run/mirilla-admin.sock", "s.recv(9); s.sendall(b'no\\n'); s.recv(99); s.close()")
+        refused, commands = self.log("--admin").split("## commands as root\n")
+        self.assertGreaterEqual(refused.count("refused on null"), 90)
+        self.assertRegex(commands, r'(?s)approved on box, once: "echo kept-approval".*finished on box with 0')
+        self.assertNotIn("refused on", commands)
+
+    @staticmethod
+    def hold(many, path, then, wait=0):
+        """So many callers of a service, one after another, each doing this."""
+        dev("python3", "-c", "import socket, time\nheld = []\n"
+                             f"for n in range({many}):\n s = socket.socket(socket.AF_UNIX); held.append(s)\n"
+                             f" s.connect({path!r}); {then}\ntime.sleep({wait})")
+
+    def test_idle_callers_do_not_keep_the_user_from_stopping(self):  # S16
+        self.addCleanup(root, SERVER, "pkill -x sleep", check=False)
+        self.assertEqual(self.ask("true", answer="window").returncode, 0)
+        started = self.start("sleep 30")
+        self.until(self.sleeping(1))
+        idle = threading.Thread(target=self.hold, args=(70, "/run/mirilla-admin-stop.sock", "pass", 15))
+        idle.start()
+        self.addCleanup(idle.join)
+        time.sleep(1)
+        done = agent("admin-stop", "--running")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("cut the connection of 1 command, on box", done.stdout)
+        started.communicate(timeout=10)
+
+    def test_a_caller_that_leaves_or_sends_nonsense_is_in_the_log(self):  # S16
+        self.assertEqual(self.ask("true", answer="window").returncode, 0)
+        asked = '{"server": "box", "why": "x", "command": "touch /tmp/mark; echo left-at-once"}\n'
+        self.hold(1, "/run/mirilla-admin.sock", f"s.sendall({asked.encode()!r}); s.close()")
+        self.hold(1, "/run/mirilla-admin.sock", "s.sendall(b'[' * 60000 + b'\\n'); s.recv(9); s.recv(99)")
+        log = self.log("--admin")
+        self.assertIn('refused on box: "touch /tmp/mark; echo left-at-once": the caller left before the approval', log)
+        self.assertIn("refused on null: null: incomplete request", log)
+        self.assertNotIn("RecursionError", log)
+        self.assertNotEqual(root(SERVER, "test -e /tmp/mark", check=False).returncode, 0)
+
+    def test_a_slow_notification_does_not_count_as_a_running_command(self):  # S16
+        self.assertEqual(self.ask("true", answer="window").returncode, 0)
+        root(PC, "cp -p /usr/bin/notify-send /root/notify-send; printf '#!/bin/sh\\nsleep 9\\n' > /usr/bin/notify-send")
+        self.addCleanup(root, PC, "cp -p /root/notify-send /usr/bin/notify-send")
+        started = self.start("echo done")
+        self.assertEqual(started.stdout.readline(), "done\n")
+        time.sleep(1)
+        self.assertIsNone(started.poll())  # it still waits for its notification
+        self.assertEqual(agent("admin-stop", "--running").stdout, "every approval ended; the next command asks again\n")
+
+    def test_admin_stop_says_what_still_runs(self):  # S16
+        ended = "every approval ended; the next command asks again\n"
+        self.assertEqual(agent("admin-stop").stdout, ended)
+        self.assertEqual(self.ask("true", answer="window").returncode, 0)
+        running = [self.start("echo begun; sleep 8") for _ in range(2)]
+        self.until(self.sleeping(2))
+        done = agent("admin-stop")
+        self.assertEqual((done.returncode, done.stdout), (0, ended + "2 commands are still running, on box; to cut "
+                                                             "their connection: mirilla admin-stop --running\n"))
+        for started in running:  # untouched: they end by themselves
+            self.assertEqual(started.communicate(), ("begun\n", ""))
+        self.assertEqual(agent("admin-stop").stdout, ended)
+        # A service that was killed leaves no command counted.
+        self.assertEqual(self.ask("true", answer="window").returncode, 0)
+        started = self.start("sleep 8")
+        self.until(self.sleeping(1))
+        root(PC, "systemctl kill -s KILL 'mirilla-admin@*'")
+        started.communicate()
+        self.assertEqual(agent("admin-stop").stdout, ended)
+        self.assertNotIn(".running", root(PC, "ls -a /run/mirilla-admin").stdout)
+        root(SERVER, "pkill -x sleep", check=False)
+
+    def test_admin_stop_with_a_service_that_does_not_count(self):  # S16
+        # As the one a plain setup keeps when the window programs are gone: it ends the approvals and says no more.
+        older = ("import runpy, sys\ntool = runpy.run_path('/opt/mirilla/mirilla')\n"
+                 "tool['main'].__globals__['administer'] = lambda *args, **asked: 0\n"
+                 "try:\n sys.exit(tool['main'](sys.argv[1:]))\nexcept tool['Failed'] as exc:\n sys.exit(f'mirilla: {exc}')")
+        done = dev("python3", "-c", older, "admin-stop")
+        self.assertEqual((done.returncode, done.stdout, done.stderr),
+                         (0, "every approval ended; the next command asks again\n", ""))
+        done = dev("python3", "-c", older, "admin-stop", "--running")
+        self.assertEqual((done.returncode, done.stderr), (1, "mirilla: no connection was cut: run mirilla setup --admin "
+                                                            "to update the service\n"))
+
+    def test_admin_stop_running_cuts_the_connection(self):  # S16
+        ended = "every approval ended; the next command asks again\n"
+        self.addCleanup(root, SERVER, "pkill -x sleep", check=False)
+        self.assertEqual(self.ask("true", answer="window").returncode, 0)
+        started = self.start("echo begun; sleep 30")
+        self.until(self.sleeping(1))
+        done = agent("admin-stop", "--running")
+        self.assertEqual((done.returncode, done.stdout), (0, ended + "cut the connection of 1 command, on box; it may "
+                                                             "go on at the server: look there before you repeat it\n"))
+        out, errors = started.communicate(timeout=10)
+        self.assertEqual((started.returncode, out), (1, "begun\n"), errors)
+        self.assertIn("mirilla: cut with mirilla admin-stop --running; the command may still be running", errors)
+        self.assertTrue(self.sleeping(1)())  # what was said: the server goes on
+        self.assertEqual(agent("admin-stop").stdout, ended)
+        self.assertIn("cut on box, it may still be running there: cut with mirilla admin-stop --running", self.log())
+        # Also when the caller no longer reads what the command says.
+        self.assertEqual(self.ask("true", answer="window").returncode, 0)
+        started = self.start("yes")
+        self.until(lambda: root(SERVER, "pgrep -x yes", check=False).returncode == 0)
+        root(PC, "pkill -STOP -f 'mirilla admin box'")
+        self.addCleanup(root, PC, "pkill -CONT -f 'mirilla admin box'", check=False)
+        time.sleep(2)
+        self.assertIn("cut the connection of 1 command", agent("admin-stop", "--running").stdout)
+        self.until(lambda: ".running" not in root(PC, "ls -a /run/mirilla-admin").stdout)
+        self.until(lambda: root(SERVER, "pgrep -x yes", check=False).returncode == 1)
+        root(PC, "pkill -CONT -f 'mirilla admin box'")
+        started.communicate(timeout=20)
+        self.assertEqual(started.returncode, 1)
+
+    def test_a_caller_that_leaves_while_its_command_runs_is_logged_as_that(self):  # S16
+        self.addCleanup(root, SERVER, "pkill -x sleep", check=False)
+        self.assertEqual(self.ask("true", answer="window").returncode, 0)
+        self.start("sleep 8 # left-behind")
+        self.until(self.sleeping(1))
+        root(PC, "pkill -f 'mirilla admin box'")
+        time.sleep(1)
+        after = self.log().split("left-behind")[-1]
+        self.assertIn("cut on box, it may still be running there: the caller left while its command ran", after)
+        self.assertNotIn("before the approval", after)
+
+    def test_a_plain_add_says_when_root_s_list_keeps_the_old_address(self):  # S16
+        self.addCleanup(self.readd)
+        root(PC, f"sed -i '1s/server/old/' {LISTED}")
+        self.shim(PC, "sudo", "exit 1")
+        done = agent("add", "box", "admin@server", "-i", "/home/dev/admin")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("The server did change, and root's list here still has the old address: run the same add again, "
+                      "or mirilla remove", done.stderr)
+
+    def test_plain_setup_without_the_window_programs_keeps_the_administrator_part(self):  # S16
+        root(PC, "rm -rf /root/newer; cp -r /opt/mirilla /root/newer; echo '# newer' >> /root/newer/local/admin-run; "
+                 "echo '# newer' >> /root/newer/server/mirilla-gate")
+        newer = "SUDO_USER=dev MIRILLA_SEAL=host sh /root/newer/local/setup.sh"
+
+        def administrator():
+            return root(PC, f"sha256sum {LIB}/local/admin-run {LIB}/local/register.sh /etc/mirilla/admin.pub "
+                            f"/etc/mirilla/admin.cred {POLICY} /etc/systemd/system/mirilla-admin*.s*; "
+                            "systemctl is-active mirilla-admin.socket mirilla-admin-stop.socket").stdout
+
+        self.addCleanup(root, PC, base.SETUP)
+        before = administrator()
+        for tool in ("zenity", "notify-send", "pkcheck"):
+            with self.subTest(tool):
+                root(PC, f"mv /usr/bin/{tool} /root/{tool}.away")
+                try:
+                    done = root(PC, newer, check=False)
+                finally:
+                    root(PC, f"mv /root/{tool}.away /usr/bin/{tool}")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(f"mirilla: warning: administrator access needs {tool} to ask you; it stays as it was",
+                              done.stderr)
+                self.assertEqual(root(PC, f"tail -n 1 {LIB}/server/mirilla-gate").stdout, "# newer\n")
+                self.assertEqual(administrator(), before)
+        self.assertEqual(self.ask("echo still").stdout, "still\n")
+        # With them there again, the administrator part is updated too.
+        root(PC, newer)
+        self.assertEqual(root(PC, f"tail -n 1 {LIB}/local/admin-run").stdout, "# newer\n")
+
     def test_one_request_at_a_time(self):
         root(PC, "echo slow > /tmp/answer")
         first = self.start("touch /tmp/mark")
@@ -360,7 +570,7 @@ class Admin(unittest.TestCase):
         self.addCleanup(docker, "exec", "-i", "-u", "dev", PC, "sh", "-c", f"cat > {path}", input=good)
         dev("sh", "-c", f"sed -i 's/\"server\"/\"elsewhere\"/' {path}")
         self.assertEqual(self.ask("hostname").stdout, root(SERVER, "hostname").stdout)
-        self.assertIn("on box (server)", self.seen("window"))
+        self.assertIn("on box (server, port 22)", self.seen("window"))
 
     def test_nothing_runs_unlogged_or_on_another_server(self):
         root(SERVER, "mv /usr/bin/logger /usr/bin/logger.away")
@@ -427,7 +637,14 @@ class Admin(unittest.TestCase):
                  ("mkdir /var/lib/mirilla-admin; echo x > /var/lib/mirilla-admin/data",
                   "/var/lib/mirilla-admin already holds something else; nothing was changed"),
                  ("mv /usr/sbin/visudo /root/visudo", "the server needs sudo installed"),
-                 ("useradd -m mirilla", "another mirilla account already exists; nothing was changed"))
+                 ("useradd -m mirilla", "another mirilla account already exists; nothing was changed"),
+                 # A program of that name that is not mirilla's.
+                 ("echo '#!/bin/sh' > /usr/local/sbin/mirilla-admin",
+                  "/usr/local/sbin/mirilla-admin is not mirilla's; nothing was changed"),
+                 ("ln -s /bin/true /usr/local/sbin/mirilla-admin",
+                  "/usr/local/sbin/mirilla-admin is not mirilla's; nothing was changed"),
+                 ("echo '#!/bin/sh' > /usr/local/sbin/mirilla-gate",
+                  "/usr/local/sbin/mirilla-gate is not mirilla's; nothing was changed"))
         script = install_script()
         for before, said in cases:
             with self.subTest(said):
@@ -454,6 +671,30 @@ class Admin(unittest.TestCase):
                 self.assertIn(f"mirilla: left alone, not mirilla's to remove: {named}\n", done.stderr)
                 self.assertIn("mirilla: removed; checked that nothing of mirilla is left\n", done.stdout)
 
+    def test_remove_leaves_a_program_that_is_not_ours(self):  # S16
+        with open(base.os.path.join(base.TOOL, "server", "uninstall.sh"), encoding="utf-8") as fh:
+            script = fh.read()
+        done = self.box("cat > /u; for p in mirilla-admin mirilla-gate; do echo their-$p > /usr/local/sbin/$p; done; "
+                        "sh /u; echo exit=$?; cat /usr/local/sbin/mirilla-admin /usr/local/sbin/mirilla-gate", script)
+        self.assertTrue(done.stdout.endswith("exit=0\ntheir-mirilla-admin\ntheir-mirilla-gate\n"),
+                        done.stdout + done.stderr)
+        for program in ("mirilla-admin", "mirilla-gate"):
+            self.assertIn(f"mirilla: left alone, not mirilla's to remove: /usr/local/sbin/{program}\n", done.stderr)
+        self.assertIn("mirilla: removed; checked that nothing of mirilla is left\n", done.stdout)
+
+    def test_programs_of_released_versions_count_as_ours(self):  # S16
+        # The lines by which they are known, as they were released: an update must keep working.
+        marks = {"mirilla-gate": "# mirilla-gate: the only program the mirilla account can run, whatever the client "
+                                 "asks for.",
+                 "mirilla-admin": "# Runs the command the user approved on his computer, and leaves it in this "
+                                  "server's log first. logger cuts what"}
+        old = "".join(f"cat > /usr/local/sbin/{name} <<'END'\n#!/bin/sh\n{line}\nEND\n" for name, line in marks.items())
+        done = self.box(f"{old}cat > /i; sh /i >/dev/null; echo install=$?; sh /s/uninstall.sh; "
+                        "ls /usr/local/sbin", install_script())
+        self.assertEqual(done.stdout.splitlines()[0], "install=0", done.stderr)
+        self.assertIn("mirilla: removed; checked that nothing is left\n", done.stdout)
+        self.assertNotIn("mirilla-", done.stdout.split("record of the questions\n")[1])
+
     def test_says_when_the_ssh_settings_would_refuse_the_account(self):  # S14
         conf = "/etc/ssh/sshd_config.d/zz-test.conf"
         script = install_script()
@@ -479,7 +720,7 @@ class Admin(unittest.TestCase):
         before = installed()
         root(PC, "mv /usr/bin/zenity /root/zenity")
         try:
-            done = root(PC, base.SETUP, check=False)
+            done = root(PC, SETUP, check=False)  # asked for by name, it needs the windows
         finally:
             root(PC, "mv /root/zenity /usr/bin/zenity")
         self.assertEqual(done.returncode, 3, done.stderr)

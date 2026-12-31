@@ -1,7 +1,7 @@
 #!/bin/sh
 # Stands in for zenity and notify-send. /tmp/answer holds what the user picks: once, window, deny, slow or stop.
 case $0 in
-    *notify-send) echo "$*" >> /tmp/notified; exit 0 ;;
+    *notify-send) printf '%s\n' "$*" >> /tmp/notified; exit 0 ;;
 esac
 id -un > /tmp/window
 cat >> /tmp/window

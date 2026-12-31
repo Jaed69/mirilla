@@ -1,0 +1,381 @@
+"""Alerts: ask the servers on a timer and tell the user only what changed. "mirilla watch" loads this file.
+
+Nothing stays running between checks. It asks only read-only questions. What the servers say is data: it is
+cleaned and cut before it is kept or shown."""
+
+import fcntl
+import json
+import os
+import re
+import runpy
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+
+UNITS = os.path.expanduser("~/.config/systemd/user")
+TIMER, SERVICE = "mirilla-watch.timer", "mirilla-watch.service"
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "mirilla")
+SETTINGS = os.path.join(STATE, "watch-settings.json")  # what the user chose: certificates and his program
+FOUND = os.path.join(STATE, "watch.json")  # what is wrong, what was said of it, and who missed one check
+DAMAGED = ".damaged"  # added to the name of a file that could not be used, which is kept aside
+KEY = re.compile(r"\S+ (down|ask|(line|cert|nocert|damaged) .+)")
+SESSION = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+DOMAIN = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,250}[A-Za-z0-9])?")  # as the server checks it
+DAYS = 14  # a certificate with this many days left, or fewer, is a problem
+MOST = 30  # lines kept for one server
+LONGEST = 1 << 20  # bytes taken of one answer
+SHOWN = 10  # lines in one notification
+harmless, plain = (runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "local", "notify.py"))[name]
+                   for name in ("harmless", "plain"))
+# A check that could not be made says nothing about its problems: these stay as they were.
+UNSEEN = {"failed services": r"failed service: ", "disk space": r"disk .* space used$",
+          "disk inodes": r"disk .* inodes used$", "memory": r"low memory: ", "load": r"high load: ",
+          "fstab mounts": r"(not mounted|read-only): ", "clock": r"clock "}
+
+
+def clean(line):
+    """A line that a server chose: no control or invisible characters, no tags, not long."""
+    line = "".join(char for char in line.replace("\t", " ") if unicodedata.category(char)[0] != "C")
+    return plain(line[:200])
+
+
+def same(line):
+    """What makes it the same problem at the next check: a figure that moves is not a new one."""
+    return re.sub(r"^high load: [0-9.]+", "high load:", re.sub(r"\d+%", "#%", line))
+
+
+def online():
+    """Whether this computer has a way out: a default route, of IPv4 or of IPv6."""
+    try:
+        with open("/proc/net/route", encoding="ascii") as fh:
+            if any(route[1] == route[7] == "00000000" for route in map(str.split, fh.readlines()[1:])):
+                return True
+    except OSError:
+        return True  # it cannot be told
+    try:
+        with open("/proc/net/ipv6_route", encoding="ascii") as fh:
+            return any(route[0] == "0" * 32 and route[1] == "00" and route[9] != "lo" for route in map(str.split, fh))
+    except OSError:
+        return False  # a system without IPv6
+
+
+def look(tool, name, domains):
+    """One server: the lines of "needs attention" (None if it did not answer) and when each certificate ends."""
+    def ask(*words):
+        return tool.ask(name, list(words), most=LONGEST)
+
+    try:
+        done = ask("status")
+        _, found, rest = done.stdout.partition("## needs attention\n")
+        if done.returncode == 255 or not found:
+            return None, {}
+        return rest.split("\n\n", 1)[0].splitlines(), {domain: expiry(ask("cert", domain)) for domain in domains}
+    except (tool.Failed, OSError, subprocess.CalledProcessError) as exc:
+        return exc  # this computer could not ask: not the server's fault
+
+
+def expiry(done):
+    """Seconds since 1970 at which the certificate ends, or None if the answer does not say."""
+    said = re.search(r"^notAfter=(.+)$", done.stdout, re.M)
+    try:
+        return ssl.cert_time_to_seconds(said.group(1).strip()) if said and not done.returncode else None
+    except ValueError:
+        return None
+
+
+def watched(key, names, certs):
+    """Whether a problem is about a server and a certificate that are still in the lists. The rest go quietly."""
+    name, kind, *rest = key.split(" ", 2)
+    return name == "." or name in names and (kind not in ("cert", "nocert") or [name, rest[0]] in certs)
+
+
+def check(tool, certs, before):
+    """What is wrong now. Keys are "SERVER KIND ..."; "." stands for this computer."""
+    names = sorted(tool.servers())
+    with ThreadPoolExecutor(tool.AT_ONCE) as pool:
+        answers = pool.map(lambda name: look(tool, name, [d for s, d in certs if s == name]), names)
+        answers = dict(zip(names, answers))
+    old = {key: text for key, text in before["problems"].items() if watched(key, names, certs)}
+    problems, misses = {}, {}
+    connected = online()
+
+    def keep(match):
+        problems.update({key: text for key, text in old.items() if match(key)})
+
+    def missed(who, key, text):
+        """Only the second time in a row is a problem, and then it stays one until an answer. Without a network it
+        does not count."""
+        if not connected:
+            misses.update({name: count for name, count in before["misses"].items() if name == who})
+            return keep(lambda known: known == key)
+        misses[who] = 2 if key in old else min(before["misses"].get(who, 0) + 1, 2)  # a gap does not solve it
+        if misses[who] == 2:
+            problems[key] = text
+
+    cannot = None
+    for name, answer in answers.items():
+        if isinstance(answer, Exception):
+            cannot = answer
+            keep(lambda key: key.startswith(name + " "))
+            continue
+        lines, certificates = answer
+        if lines is None:
+            keep(lambda key: key.startswith(name + " "))
+            missed(name, f"{name} down", f"{name}: does not answer")
+            continue
+        found = {}
+        for line in map(clean, lines):
+            if line.startswith("not checked: "):
+                unseen = UNSEEN.get(line.removeprefix("not checked: "))
+                for key in old if unseen else ():
+                    if key.startswith(f"{name} line ") and re.match(unseen, key.split(" ", 2)[2]):
+                        found.setdefault(key, old[key])
+            elif line and line != "nothing found":
+                found[f"{name} line {same(line)}"] = f"{name}: {line}"
+        # The known ones first: one that is still there is never taken as solved because others came before it.
+        for key in sorted(found, key=lambda key: key not in old)[:MOST]:
+            problems[key] = found[key]
+        if len(found) > MOST:
+            problems[f"{name} line more"] = f"{name}: more problems than are listed; see mirilla {name} status"
+        for domain, end in certificates.items():
+            key = f"{name} cert {domain}"
+            if end is None:
+                keep(lambda known: known == key)
+                missed(f"{name} {domain}", f"{name} nocert {domain}",
+                       f"{name}: no certificate for {domain} could be read")
+            elif end - time.time() <= DAYS * 86400:
+                verb = "expires" if end > time.time() else "expired"
+                date = time.strftime("%Y-%m-%d", time.gmtime(end))
+                problems[key] = f"{name}: certificate of {domain} {verb} on {date}"
+    if cannot:
+        missed(".", ". ask", f"this computer cannot ask its servers: {clean(str(cannot))}")
+    if os.path.exists(SETTINGS + DAMAGED):  # of the other file nothing is lost: what is open is said again
+        problems[". damaged settings"] = ("the settings of the alerts were damaged: set your certificates and your "
+                                          f"program again, then delete {SETTINGS}{DAMAGED}")
+    return {**before, "problems": problems, "misses": misses}
+
+
+def run_quietly(command, **options):
+    """Run what tells the user. True if it did it; what went wrong is said, never fatal."""
+    try:
+        subprocess.run(command, check=True, timeout=60, stdout=sys.stderr, text=True, **options)
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"mirilla: {os.path.basename(command[0])} failed: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
+def on_desktop(title, lines):
+    some = lines[:SHOWN] + ([f"and {len(lines) - SHOWN} more: mirilla watch"] if len(lines) > SHOWN else [])
+    return run_quietly(["notify-send", "--app-name=mirilla", "--", f"mirilla: {title}", harmless("\n".join(some))])
+
+
+def tell(settings, state, servers):
+    """Say what is new and what is solved, on the desktop and to the user's program, if he set one. What one of them
+    did not take is tried again at the next check, only there."""
+    problems, hook = state["problems"], settings["hook"]
+
+    def to_program(title, lines):
+        return run_quietly([hook], input="".join(line + "\n" for line in [f"mirilla: {title}", *lines]))
+
+    # Whoever has only his program is not told each time that there is no notify-send.
+    for field, say in (("told", on_desktop if shutil.which("notify-send") or not hook else None),
+                       ("sent", to_program if hook else None)):
+        if not say:
+            state[field] = dict(problems)  # if it comes later, it does not start with what is old
+            continue
+        told = {key: text for key, text in state[field].items() if watched(key, servers, settings["certs"])}
+        new = {key: text for key, text in problems.items() if key not in told}
+        solved = {key: text for key, text in told.items() if key not in problems}
+        if new and say("new problem" + "s" * (len(new) > 1), sorted(new.values())):
+            told.update(new)
+        if solved and say("solved", sorted(solved.values())):
+            told = {key: text for key, text in told.items() if key not in solved}
+        state[field] = told
+
+
+def proper(content):
+    """Whether what a file held has the shape that the rest of this program expects."""
+    kept = [content.get(field, {}) for field in ("problems", "told", "sent")]
+    misses, certs, hook = content.get("misses", {}), content.get("certs", []), content.get("hook")
+    return (all(isinstance(each, dict) for each in (*kept, misses))
+            and all(KEY.fullmatch(key) and isinstance(text, str) for each in kept for key, text in each.items())
+            and all(isinstance(count, int) for count in misses.values())
+            and isinstance(certs, list) and (hook is None or isinstance(hook, str))
+            and all(isinstance(pair, list) and len(pair) == 2 and all(isinstance(word, str) for word in pair)
+                    and DOMAIN.fullmatch(pair[1]) for pair in certs))
+
+
+def load(path, empty):
+    """What the file holds. A damaged one is put aside, or no check would ever work again."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            content = json.load(fh)
+        if isinstance(content, dict) and proper(content):
+            return {**empty, **content}
+    except FileNotFoundError:
+        return empty
+    except (ValueError, RecursionError):
+        pass
+    os.replace(path, path + DAMAGED)
+    print(f"mirilla: warning: {path} was damaged; it is now {path}{DAMAGED}", file=sys.stderr, flush=True)
+    return empty
+
+
+def save(tool, path, content):
+    tool.write(path, json.dumps(content, indent=2, sort_keys=True) + "\n")
+
+
+def settings_now():
+    return load(SETTINGS, {"certs": [], "hook": None})
+
+
+def found_now():
+    return load(FOUND, {"problems": {}, "told": {}, "sent": {}, "misses": {}})
+
+
+def marker():
+    """Locked during a check; its time is that of the last one. In memory, so a check writes nothing on disk."""
+    if os.path.isdir(SESSION):
+        return os.path.join(SESSION, "mirilla-watch.last")
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    return os.path.join(STATE, "watch.last")
+
+
+def check_now(tool):
+    path = marker()
+    with open(path, "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # two at once would say the same twice
+        settings = settings_now()
+        before = found_now()
+        state = check(tool, settings["certs"], before)
+        tell(settings, state, tool.servers())
+        if state != before:
+            save(tool, FOUND, state)
+        os.utime(path)
+
+
+def systemctl(*words):
+    return subprocess.run(["systemctl", "--user", *words], env={**os.environ, "XDG_RUNTIME_DIR": SESSION},
+                          capture_output=True, text=True)
+
+
+def show():
+    """Whether it is on, when it last looked and what is open."""
+    try:
+        with open(os.path.join(UNITS, TIMER), encoding="utf-8") as fh:
+            every = re.search(r"OnUnitActiveSec=(\d+)min", fh.read()).group(1)
+    except (FileNotFoundError, AttributeError):
+        every = None
+    if every and not systemctl("is-active", "--quiet", TIMER).returncode:
+        print(f"watch: on, every {every} minutes")
+    else:
+        print("watch: off; mirilla watch on turns it on")
+    try:
+        last = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(marker()).st_mtime))
+    except FileNotFoundError:
+        last = "none since this computer started"
+    print(f"last check: {last}")
+    settings = settings_now()
+    for server, domain in settings["certs"]:
+        print(f"certificate watched: {domain} on {server}")
+    if settings["hook"]:
+        print(f"program: {settings['hook']}")
+    problems = sorted(found_now()["problems"].values())
+    print("open problems:" if problems else "open problems: none")
+    for text in problems:
+        print(f"  {text}")
+
+
+def on(tool, every):
+    if not 5 <= every <= 1440:
+        raise tool.Failed("--every goes from 5 to 1440 minutes")
+    installed = os.path.join(tool.INSTALLED, "mirilla")
+    if not os.path.exists(os.path.join(tool.INSTALLED, "watch")) or not os.path.exists(tool.CA_PUBLIC):
+        raise tool.Failed("run mirilla setup first")
+    def quoted(text):
+        return text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+    # The user's manager may not have what his shell has.
+    environment = "".join(f'Environment="{name}={quoted(os.environ[name])}"\n'
+                          for name in ("XDG_CONFIG_HOME", "XDG_STATE_HOME") if os.environ.get(name))
+    tool.write(os.path.join(UNITS, SERVICE),
+               "[Unit]\nDescription=mirilla: ask the servers and notify what changed\n\n"
+               f"[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I {installed} watch now\n{environment}"
+               "Nice=10\nMemoryMax=512M\nTimeoutStartSec=15min\nSyslogIdentifier=mirilla-watch\n")
+    tool.write(os.path.join(UNITS, TIMER),
+               "[Unit]\nDescription=mirilla: check the servers\n\n"
+               f"[Timer]\nOnActiveSec=1min\nOnUnitActiveSec={every}min\nAccuracySec=1min\n\n"
+               "[Install]\nWantedBy=timers.target\n")
+    for words in (["daemon-reload"], ["enable", TIMER], ["restart", TIMER]):
+        done = systemctl(*words)
+        if done.returncode:
+            raise tool.Failed(f"the timer could not be started: {done.stderr.strip()}")
+    print(f"watch is on: every {every} minutes while you are signed in, the first time in a minute")
+    if not shutil.which("notify-send") and not settings_now()["hook"]:
+        print("mirilla: warning: there is no notify-send here, so nothing will tell you; see mirilla watch hook",
+              file=sys.stderr)
+
+
+def off(tool, quiet=False):
+    """Take the timer out. The certificates, the program and what is open are kept."""
+    files = [os.path.join(UNITS, name) for name in (TIMER, SERVICE)]
+    if quiet and not any(map(os.path.exists, files)):
+        return
+    done = systemctl("disable", "--now", TIMER)
+    if systemctl("is-active", TIMER).stdout.strip() not in ("inactive", "failed", "unknown"):
+        raise tool.Failed(f"the alerts could not be turned off: {done.stderr.strip()}; run mirilla watch off in your "
+                          "own session")
+    systemctl("stop", SERVICE)
+    for path in files:
+        if os.path.exists(path):
+            os.unlink(path)
+    systemctl("daemon-reload")
+    print("watch is off")
+
+
+def watch_certificate(tool, server, domain, remove):
+    settings = settings_now()
+    pair = [server, domain]
+    if remove:
+        if pair not in settings["certs"]:
+            raise tool.Failed(f"the certificate of {domain} on {server} is not watched")
+        settings["certs"].remove(pair)
+    else:
+        if server not in tool.servers():
+            raise tool.Failed(f"unknown server: {server}; mirilla list shows them")
+        if not DOMAIN.fullmatch(domain):
+            raise tool.Failed(f"not a valid domain: {domain}")
+        if pair not in settings["certs"]:
+            settings["certs"].append(pair)
+    save(tool, SETTINGS, settings)
+    print(f"{'no longer ' if remove else ''}watching the certificate of {domain} on {server}")
+
+
+def set_hook(tool, program):
+    if program:
+        program = os.path.abspath(program)
+        if not (os.path.isfile(program) and os.access(program, os.X_OK)):
+            raise tool.Failed(f"{program} is not a program that can run; see chmod +x")
+    save(tool, SETTINGS, {**settings_now(), "hook": program})
+    print(f"each notification also runs {program}" if program else "no program of yours runs any more")
+
+
+def run(args, tool):
+    if args.action == "on":
+        on(tool, args.every)
+    elif args.action == "off":
+        off(tool)
+    elif args.action == "cert":
+        watch_certificate(tool, args.server, args.domain, args.remove)
+    elif args.action == "hook":
+        set_hook(tool, None if args.remove else args.program)
+    else:
+        if args.action == "now":
+            check_now(tool)
+        show()
+    return 0
