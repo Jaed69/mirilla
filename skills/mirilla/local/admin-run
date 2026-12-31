@@ -4,7 +4,8 @@
 systemd starts it as root for each request; callers never see the administrator key. The request is one JSON line
 {"server", "why", "command"}; the answer is JSON lines: {"started"} first, then {"out"} and {"err"} in base64, then
 {"exit"} or {"refused"}. As "admin-run stop" it ends every approval, also one the user is still being asked for,
-and answers {"running"}, the servers of the commands still running; asked {"running": true}, it cuts them.
+and answers {"running"}, the servers of the commands still running; asked {"running": true}, it cuts them and
+says {"cut"}.
 """
 
 import base64
@@ -155,7 +156,7 @@ def stop(client):
     names = still_running()
     if names:
         note(f"{'cutting' if cut else 'still running'} on: {', '.join(names)}")
-    answer(client, running=names)
+    answer(client, running=names, cut=cut)
 
 
 def stopped_since(moment, mark=".stopped"):

@@ -527,7 +527,7 @@ def exchange(path, asked, started, got):
                 if "exit" in message:
                     return message["exit"]
                 if "running" in message:
-                    got["running"] = message["running"]
+                    got.update(message)
                 for part, stream in (("out", sys.stdout.buffer), ("err", sys.stderr.buffer)):
                     if part in message:
                         stream.write(base64.b64decode(message[part]))
@@ -552,6 +552,8 @@ def cmd_admin_stop(args):
             raise Failed("no connection was cut: run mirilla setup --admin to update the service")
         return 0
     names = got["running"]
+    if args.running and not got.get("cut"):
+        raise Failed("the service did not take the request to cut what runs now; run it again")
     if names:
         commands = f"{len(names)} command{'s' * (len(names) > 1)}"
         where = ", ".join(sorted(set(names)))
@@ -754,8 +756,8 @@ def cmd_log(args):
         done = subprocess.run([*command, "--reverse", f"--grep={pattern}"], capture_output=True, text=True,
                               errors="replace")
         print("".join(reversed(done.stdout.splitlines(True))), end="", flush=True)
+        print(done.stderr, end="", file=sys.stderr, flush=True)  # also "you may not see all of it"
         if done.returncode and "-- No entries --" not in done.stdout:
-            print(done.stderr, end="", file=sys.stderr, flush=True)
             code = max(code, done.returncode)
     return code
 

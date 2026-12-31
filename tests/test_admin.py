@@ -468,6 +468,25 @@ class Admin(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (1, "mirilla: no connection was cut: run mirilla setup --admin "
                                                             "to update the service\n"))
 
+    def test_admin_stop_never_says_it_cut_what_it_did_not(self):  # S16
+        # The service gave up reading before the request came: it counts the commands, and cuts none.
+        late = ("import runpy, sys\ntool = runpy.run_path('/opt/mirilla/mirilla')\n"
+                "def administer(path, got, **asked):\n got.update(running=['box'], cut=False)\n"
+                "tool['main'].__globals__['administer'] = administer\n"
+                "try:\n sys.exit(tool['main'](sys.argv[1:]))\nexcept tool['Failed'] as exc:\n sys.exit(f'mirilla: {exc}')")
+        done = dev("python3", "-c", late, "admin-stop", "--running")
+        self.assertEqual((done.returncode, done.stderr), (1, "mirilla: the service did not take the request to cut what "
+                                                            "runs now; run it again\n"))
+        self.assertNotIn("cut", done.stdout)
+        slow = root(PC, "python3 -c \"import socket, time\ns = socket.socket(socket.AF_UNIX)\n"
+                        "s.connect('/run/mirilla-admin-stop.sock'); time.sleep(3); print(s.recv(999))\"").stdout
+        self.assertIn('"cut": false', slow)
+
+    def test_the_log_says_when_it_may_not_show_all(self):  # S16
+        self.shim(PC, "journalctl", "echo '-- No entries --'; echo 'Hint: you may not see all' >&2; exit 1")
+        done = agent("log", "--admin")
+        self.assertIn("Hint: you may not see all", done.stderr)
+
     def test_admin_stop_running_cuts_the_connection(self):  # S16
         ended = "every approval ended; the next command asks again\n"
         self.addCleanup(root, SERVER, "pkill -x sleep", check=False)
