@@ -1,6 +1,6 @@
 ---
 name: mirilla
-description: "Trigger: check, audit or debug a remote server, VPS, SSH, production logs, containers, disk, memory, certificates, open ports, pending updates. The one way to look at the user's servers: by name, no keys, no prompts, read-only. Also the one way to change something on them, where the owner allowed it: restart a service, edit a file, install an update, each approved by the user with their password."
+description: "Trigger: check, audit or debug a remote server, VPS, SSH, production logs, containers, disk, memory, certificates, open ports, pending updates. The one way to look at the user's servers: by name, no keys, no prompts, read-only. Also the one way to change something on them, where the owner allowed it: restart a service, edit a file (with a copy to undo it), install an update, each approved by the user with their password."
 ---
 
 # mirilla
@@ -58,11 +58,37 @@ The user sees the command and your reason in a window, picks **only this command
 - Denied or not answered? Stop and talk to the user. Never repeat it, reword it or look for another way in.
 - The 10 minutes are for the task the user approved, not for anything else. End them with `mirilla admin-stop` when the task is done. It says how many commands still run and where; `mirilla admin-stop --running` also cuts their connection, and they may go on at the server.
 - `mirilla log --admin` shows the last commands, the refused ones first and apart.
+- `admin-stop` also ends `do`, `put`, `undo`, `changes` and `action` requests that wait for the user.
 - Before something that cannot be undone, make a copy and say so in `--why`.
 - Never write a password or token in the command: it stays in the logs of both computers.
 - The output is not filtered. Do not print files that hold passwords.
 - Letters of European languages and ASCII only; other symbols go through `printf`.
 - It runs with `sh`, without terminal or input, for 30 minutes at most: use the options that answer by themselves, such as `apt-get -y`.
+
+### Actions the user saved
+
+```sh
+mirilla actions [NAME]                             # read this first: no password needed
+mirilla do NAME restart-web --why "502 since 10:00"
+mirilla action add NAME restart-web --why "the web hangs after a deploy" 'systemctl restart web'
+mirilla action remove NAME restart-web --why "not used any more"
+```
+
+`do` asks the user every time, like `admin`, without the 10 minutes. If a saved action fits the task, use it instead of `admin`. `action add` only proposes: the user reads the command and types their password, or nothing is saved. Propose one when the user asks, or for a command they approve again and again; never to get around a "no".
+
+### Changing a file
+
+```sh
+mirilla put NAME /etc/nginx/conf.d/shop.conf ./shop.conf --why "raise the upload limit"
+mirilla changes NAME                               # id, date, path, why, and if it is in place, not in place or changed since
+mirilla undo NAME ID --why "it broke the uploads"
+```
+
+Use these, not `admin`, to change a text file: the user sees the difference and a copy is kept. Write the whole new file in LOCALFILE; `put` replaces the file. You do not get the old content, so build the new one from what you know, or ask the user for it. The user types a password twice and reads a window: allow six minutes.
+
+- Only text of up to 200 KB without symbols, up to 400 changed lines with no 20 spaces in a row near them, in folders that only root can change (such as `/etc`), no links. Anything else, and files of keys or passwords, is refused: say so to the user.
+- A refusal does not say why, on purpose. `mirilla log --admin` does; if you cannot read it, ask the user to.
+- `undo` refuses if the file changed since. Add `--anyway` only if the user agrees to lose what was done after.
 
 ## Alerts
 
@@ -121,6 +147,10 @@ mirilla watch hook PROGRAM                     # also give the text to a program
 | `not allowed` | Outside the list; see `help` |
 | `administrator access is not ready`, `no administrator access to NAME` | The user runs the command that the message gives |
 | `the user did not approve it` | Stop. Ask the user in the conversation |
+| `nothing was written: the user did not approve it, or ...` | `put` or `undo` was denied, or the file cannot be changed this way; `mirilla log --admin` says which. Do not try other paths |
+| `the file changed since ...` | Somebody else changed it. Tell the user before asking again |
+| `the saved action changed while the user was asked` | It was saved again meanwhile; look with `mirilla actions` |
+| `that path holds keys or passwords, or is mirilla's` | Do not look for another way: ask the user |
 | `cut with mirilla admin-stop --running` | The user, or another program, stopped it. It may have run in part: look at the server, and do not repeat it on your own |
 | `it stays as it was, and the rest is updated` | `setup` could not find a program that asks the user; the user installs it and runs `setup --admin` |
 | `another request is waiting` | Another agent is asking the user now; wait for it to end |

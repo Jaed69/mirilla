@@ -97,4 +97,6 @@ take_out mirilla /usr/local/sbin/mirilla-gate 'mirilla ALL=(root) NOPASSWD: /usr
 [ -z "$left" ] || exit 4
 if [ -z "$foreign" ]; then echo "mirilla: removed; checked that nothing is left"
 else echo "mirilla: removed; checked that nothing of mirilla is left"; fi
+[ ! -d /var/backups/mirilla ] ||
+    echo "mirilla: the copies of the files it changed stay in /var/backups/mirilla (root only)"
 echo "mirilla: the server's own log keeps the record of the questions"

@@ -17,5 +17,11 @@ case $1 in
         trap 'rm -f "$list/.new"' EXIT
         { echo "# $3 $4"; sed "s/^/$name /"; } > "$list/.new"
         mv "$list/.new" "$list/$name" ;;
-    remove) rm -f "$list/$name" ;;
+    remove)
+        rm -f "$list/$name"
+        # A server taken out takes its saved actions with it.
+        if [ -d "/etc/mirilla/actions/$name" ]; then
+            rm -rf "/etc/mirilla/actions/$name"
+            echo "mirilla: the saved actions of $name are gone with it" >&2
+        fi ;;
 esac

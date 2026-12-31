@@ -45,7 +45,8 @@ COPY = {"": 755, "SKILL.md": 644, "local": 755, "local/ca-sign": 755, "local/mir
         "server/mirilla-gate": 755, "server/uninstall.sh": 644, "server/admin-install.sh": 644, "local/admin-run": 755,
         "local/register.sh": 644, "local/mirilla-admin.socket": 644, "local/mirilla-admin@.service": 644,
         "local/mirilla-admin-stop.socket": 644, "local/mirilla-admin-stop@.service": 644,
-        "local/io.github.jaed69.mirilla.policy": 644, "local/notify.py": 644, "watch": 644}
+        "local/io.github.jaed69.mirilla.policy": 644, "local/notify.py": 644, "watch": 644,
+        "local/saved.py": 644, "server/files.sh": 644}
 RULE = "mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate\n"
 FULL_ONLY = (["containers"], ["container", "web"], ["container-logs", "web"], ["usage"], ["firewall"], ["ssh-config"],
              ["deleted-files"])
@@ -1290,7 +1291,7 @@ EOF
         self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "mirilla")
         with open(os.path.join(REPO, ".claude-plugin", "plugin.json"), encoding="utf-8") as fh:
             version = json.load(fh)["version"]
-        self.assertEqual((by_id[1]["result"]["serverInfo"]["version"], version), ("0.2.0", "0.2.0"))
+        self.assertEqual((by_id[1]["result"]["serverInfo"]["version"], version), ("0.3.0", "0.3.0"))
         self.assertIn("tools", by_id[1]["result"]["capabilities"])
         self.assertEqual(by_id[2]["result"], {})
         codes = {number: reply["error"]["code"] for number, reply in by_id.items() if "error" in reply}
@@ -1455,7 +1456,8 @@ EOF
                 self.assertIn("mirilla: still there: the group mirilla, which others are in: ana\n", done.stderr)
 
     def test_names_that_are_words_of_mirilla(self):
-        for name in ("all", "mcp", "demo", "add", "remove", "setup", "list", "log", "admin", "admin-stop", "watch"):
+        for name in ("all", "mcp", "demo", "add", "remove", "setup", "list", "log", "admin", "admin-stop", "watch",
+                     "actions", "action", "do", "put", "changes", "undo"):
             with self.subTest(name):
                 done = agent("add", name, "admin@server")
                 self.assertEqual((done.returncode, done.stdout), (1, ""))

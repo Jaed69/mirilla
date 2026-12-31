@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
 """mirilla: let any agent look at the user's servers by name, without keys and without being able to change them.
 
-What changes a server goes through "admin", which runs nothing until the user approves it with his password."""
+What changes a server goes through "admin", "do", "put" or "undo", which run nothing until the user approves it
+with his password."""
 
 import argparse
 import base64
@@ -13,6 +14,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,7 +30,7 @@ COPIED = ("mirilla", "SKILL.md", "local/setup.sh", "local/ca-sign", "local/miril
           "local/mirilla-ca@.service", "local/admin-run", "local/register.sh", "local/mirilla-admin.socket",
           "local/mirilla-admin@.service", "local/mirilla-admin-stop.socket", "local/mirilla-admin-stop@.service",
           "local/io.github.jaed69.mirilla.policy", "server/install.sh", "server/admin-install.sh",
-          "server/mirilla-gate", "server/uninstall.sh", "local/notify.py", "watch")
+          "server/mirilla-gate", "server/uninstall.sh", "local/notify.py", "watch", "local/saved.py", "server/files.sh")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "mirilla")
 SERVERS, KNOWN = os.path.join(CONFIG, "servers.json"), os.path.join(CONFIG, "known_hosts")
 CA_SOCKET = "/run/mirilla-ca.sock"
@@ -37,12 +39,15 @@ ADMIN_SOCKET = "/run/mirilla-admin.sock"
 STOP_SOCKET = "/run/mirilla-admin-stop.sock"
 ADMIN_PUBLIC = "/etc/mirilla/admin.pub"
 ADMIN_LIST = "/etc/mirilla/admin"
+ACTIONS = "/etc/mirilla/actions"
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 WORD = re.compile(r"[A-Za-z0-9_.@:-]+")
-COMMANDS = ("setup", "add", "remove", "list", "log", "mcp", "demo", "admin", "admin-stop", "watch")
+COMMANDS = ("setup", "add", "remove", "list", "log", "mcp", "demo", "admin", "admin-stop", "watch", "actions",
+            "action", "do", "put", "changes", "undo")
 RESERVED = COMMANDS + ("all",)  # no server takes these names
 AT_ONCE = 8  # servers asked at the same time
+BIGGEST = 204800  # bytes of a file that "put" takes
 PROTOCOLS = ("2024-11-05", "2025-06-18", "2025-11-25")  # of MCP, the latest last; 2025-03-26 asks for batches
 DEMO_IMAGE = "ubuntu:24.04"
 
@@ -279,7 +284,7 @@ def handle(method, params):
     if method == "initialize":
         asked = params.get("protocolVersion")
         return {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[-1], "capabilities": {"tools": {}},
-                "serverInfo": {"name": "mirilla", "version": "0.2.0"}}
+                "serverInfo": {"name": "mirilla", "version": "0.3.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -497,22 +502,22 @@ def register(*words, **options):
         raise Failed("root's list of servers on this computer was not changed; see the message above")
 
 
-def administer(path, got=None, **asked):
+def administer(service, got=None, **asked):
     """Ask the local service, which asks the user. Gives the exit code of the command."""
     started = []
     try:
-        return exchange(path, asked, started, {} if got is None else got)
+        return exchange(service, asked, started, {} if got is None else got)
     except (ConnectionError, ValueError):  # ValueError: a line cut in the middle
         if started:
             raise Failed("the answer was cut, so it may have run or not; see mirilla log") from None
-        nothing = "the approvals were not ended" if path == STOP_SOCKET else "nothing was run"
+        nothing = "the approvals were not ended" if service == STOP_SOCKET else "nothing was run"
         raise Failed(f"the service on this computer did not start, so {nothing}; try again or see mirilla log") from None
 
 
-def exchange(path, asked, started, got):
+def exchange(address, asked, started, got):
     with socket.socket(socket.AF_UNIX) as service:
         try:
-            service.connect(path)
+            service.connect(address)
         except OSError as exc:
             raise Failed(f"administrator access is not ready on this computer ({exc.strerror}); "
                          "the user runs mirilla setup --admin once") from None
@@ -536,11 +541,67 @@ def exchange(path, asked, started, got):
 
 
 def cmd_admin(args):
-    code = administer(ADMIN_SOCKET, server=args.name, why=args.why, command=args.shell)
+    return ran(administer(ADMIN_SOCKET, server=args.name, why=args.why, command=args.shell))
+
+
+def ran(code):
+    """The exit code of a command run as root."""
     if code == 255:
         print("mirilla: 255 can mean that the connection failed or was lost, so the command may have run or not; "
               "look at the server before you repeat it", file=sys.stderr)
     return code
+
+
+def cmd_do(args):
+    return ran(administer(ADMIN_SOCKET, op="do", server=args.name, action=args.action_name, why=args.why))
+
+
+def cmd_action(args):
+    # "shell", not "command": a service of an older version takes the second for something to run.
+    asked = {"shell": args.shell} if args.what == "add" else {}
+    return administer(ADMIN_SOCKET, op=f"action-{args.what}", server=args.name, action=args.action_name,
+                      why=args.why, **asked)
+
+
+def cmd_actions(args):
+    """Root's list, which everybody on this computer may read."""
+    found = ""
+    try:
+        names = [args.name] if args.name else sorted(os.listdir(ACTIONS))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        folder = os.path.join(ACTIONS, name)
+        if not NAME.fullmatch(name) or not os.path.isdir(folder):
+            continue
+        for action in sorted(filter(NAME.fullmatch, os.listdir(folder))):
+            try:
+                entry = json.loads(read(folder, action))
+                command, why = entry["command"].replace("\n", "\n           "), entry["why"]
+            except (ValueError, KeyError, TypeError, AttributeError):
+                command, why = "?", "damaged; remove it and add it again"
+            found += f"{name} {action}\n  for: {why}\n  command: {command}\n"
+    print(found or "no saved actions\n", end="")
+    return 0
+
+
+def cmd_put(args):
+    if not stat.S_ISREG(os.stat(args.file).st_mode):
+        raise Failed(f"{args.file} is not a plain file")
+    with open(args.file, "rb") as fh:
+        content = fh.read(BIGGEST + 1)
+    if len(content) > BIGGEST:
+        raise Failed("mirilla put takes files of up to 200 KB")
+    return administer(ADMIN_SOCKET, op="put", server=args.name, path=args.path, why=args.why,
+                      content=base64.b64encode(content).decode())
+
+
+def cmd_changes(args):
+    return administer(ADMIN_SOCKET, op="changes", server=args.name)
+
+
+def cmd_undo(args):
+    return administer(ADMIN_SOCKET, op="undo", server=args.name, id=args.id, why=args.why, anyway=args.anyway)
 
 
 def cmd_admin_stop(args):
@@ -718,7 +779,7 @@ def cmd_add(args):
 def cmd_remove(args):
     # Also for a name that is not registered: an add may have failed halfway.
     as_administrator(args, read(HERE, "server", "uninstall.sh"))
-    if os.path.exists(os.path.join(ADMIN_LIST, args.name)):
+    if any(os.path.exists(os.path.join(folder, args.name)) for folder in (ADMIN_LIST, ACTIONS)):
         register("remove", args.name)
     everyone = servers()
     everyone.pop(args.name, None)
@@ -787,6 +848,40 @@ def main(argv):
     p.add_argument("--why", required=True, help="one line the user reads before deciding")
     p.add_argument("shell", metavar="COMMAND", help="one quoted text for sh, e.g. 'systemctl restart web'")
     p.set_defaults(func=cmd_admin)
+    p = sub.add_parser("actions", help="the commands you saved for agents to ask for")
+    p.add_argument("name", nargs="?", metavar="SERVER")
+    p.set_defaults(func=cmd_actions)
+    p = sub.add_parser("action", help="save or remove one, if the user approves it with his password")
+    p.set_defaults(func=cmd_action)
+    action = p.add_subparsers(dest="what", metavar="add|remove", required=True, prog="mirilla action")
+    for what, text in (("add", "save a command under a name, or replace it"), ("remove", "take one out")):
+        p = action.add_parser(what, help=text)
+        p.add_argument("name", metavar="SERVER")
+        p.add_argument("action_name", metavar="ACTION")
+        p.add_argument("--why", required=True, help="one line the user reads before deciding")
+        if what == "add":
+            p.add_argument("shell", metavar="COMMAND", help="one quoted text for sh, with nothing left to fill in")
+    p = sub.add_parser("do", help="run a saved action, if the user approves it with his password")
+    p.add_argument("name", metavar="SERVER")
+    p.add_argument("action_name", metavar="ACTION")
+    p.add_argument("--why", required=True, help="one line the user reads before deciding")
+    p.set_defaults(func=cmd_do)
+    p = sub.add_parser("put", help="change a text file of a server, after the user sees the difference")
+    p.add_argument("name", metavar="SERVER")
+    p.add_argument("path", metavar="/PATH", help="the file on the server")
+    p.add_argument("file", metavar="LOCALFILE", help="what it should hold")
+    p.add_argument("--why", required=True, help="one line the user reads before deciding")
+    p.set_defaults(func=cmd_put)
+    p = sub.add_parser("changes", help="the files changed with put and undo, if the user approves it")
+    p.add_argument("name", metavar="SERVER")
+    p.set_defaults(func=cmd_changes)
+    p = sub.add_parser("undo", help="put a changed file back, after the user sees the difference")
+    p.add_argument("name", metavar="SERVER")
+    p.add_argument("id", metavar="ID", help="as mirilla changes shows it")
+    p.add_argument("--why", required=True, help="one line the user reads before deciding")
+    p.add_argument("--anyway", action="store_true",
+                   help="also if the file changed since; what was done to it after that is lost")
+    p.set_defaults(func=cmd_undo)
     p = sub.add_parser("admin-stop", help="end every 10-minute approval now, and say what still runs")
     p.add_argument("--running", action="store_true",
                    help="also cut the connection of the commands running now; they may go on at the server")

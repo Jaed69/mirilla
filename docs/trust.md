@@ -29,13 +29,15 @@ It opens no ports and leaves nothing running. Everything belongs to root, so the
 
 `add NAME USER@HOST --admin --show` prints those changes and the whole script.
 
+`put`, `undo` and `changes` install nothing: each sends a short `sh` program ([files.sh](../skills/mirilla/server/files.sh)) as the command you approve. What it leaves is `/var/backups/mirilla`, root only, with a copy of each file as it was before a change. Nothing cleans it, and `remove` leaves it: an old file may hold passwords.
+
 ## What `setup` puts on your computer
 
 A copy of the tool in `/usr/local/lib/mirilla`, the command `/usr/local/bin/mirilla`, the sealed authority in `/etc/mirilla`, and a systemd service that signs certificates. They belong to root, so an agent working as you cannot change what `add` will install later.
 
 `watch on`, which is off unless you ask for it, adds a service and a timer of your user in `~/.config/systemd/user`; `watch` keeps what it found in `~/.local/state/mirilla`. These belong to you, not to root: any program of yours can turn the alerts off, or change the program that `watch hook` runs.
 
-`setup --admin` also puts a second sealed key and the list of the servers you may change in `/etc/mirilla`, two more services that systemd starts on demand (one asks you and runs the command, one ends the approvals), and one polkit policy so your system can ask for your password.
+`setup --admin` also puts a second sealed key and the list of the servers you may change in `/etc/mirilla`, two more services that systemd starts on demand (one asks you and runs the command, one ends the approvals), and one polkit policy so your system can ask for your password. The actions you save are in `/etc/mirilla/actions`: only root writes them, and everybody on your computer can read them.
 
 ## What stops what
 
@@ -46,6 +48,10 @@ A copy of the tool in `/usr/local/lib/mirilla`, the command `/usr/local/bin/miri
 | The account tries to widen its access | Its program, access line and `sudo` rule belong to root |
 | Someone impersonates the server | Its identity is fixed when you add it, over the connection you already trust |
 | An agent asks to change something | With `--admin`, nothing runs until you read the whole command in a window and type your password. Without it, nothing can |
+| An agent wants to run a saved action | It asks you every time, with the exact command; the 10 minutes do not count |
+| A saved action is replaced while you are being asked | Nothing runs |
+| An agent wants to change a file | You see the whole difference first. It is written only if the file is still the one you saw, with a copy kept |
+| An agent uses `put` to find out what a file holds | Nothing is read before your password, and the answer it gets says nothing of the file |
 | `add` changes a server while you are being asked | An approval is good only for the address and host keys you were shown |
 | You doubt what an agent did | Every question is in the server's log (`journalctl -t mirilla-gate`) and every certificate in yours (`mirilla log`), where every command asked for stays too, also the refused ones (`mirilla log --admin`) |
 | A server writes something hostile where the alerts read it | Its lines are cut, and lose control characters and tags, before they are kept, shown or given to your program |
@@ -57,6 +63,9 @@ With `--admin`, read-only means *read-only unless you approve a change*:
 - **The `docker` group goes around the approval.** If your user is in it, any of your programs is root on your computer and can use the administrator key without asking you. Leave the group, or use Docker without root, before you trust the approval.
 - **So do your administrator keys without a passphrase**, if an agent can reach them.
 - **The approval protects against an agent that asks for too much, not against malware** in your account: a hostile program could imitate a password window or watch what you type.
+- **`put` and `undo` read a file as root before you approve the change**, or you could not judge the difference. That is why they ask for your password twice: once to read, once to write. The read is written in both logs, and so is why a change could not be shown (never the content): a program that can read your system's log learns that much. What the window shows is in your own session, where a hostile program of yours could read it, so look only at files you would open yourself.
+- **A wrong change of a file is still a change.** `undo` puts the file back, not what a service did after reading the wrong one.
+- **On a server with BusyBox** (Alpine), a changed file keeps its owner and mode, but not an ACL or SELinux label.
 - **What you approve runs whole, as root**: read it. Its output is not filtered for passwords, and root on the server can do anything, also clear its log.
 - **The 10 minutes are for the server, not for one agent.** Any program of your user can use them; `mirilla admin-stop` ends them, and `--running` also cuts what runs now. Each command inside them shows a notification; if it cannot be shown, the command still runs and `mirilla log` says so.
 - **Closing the caller, or `admin-stop --running`, cuts the connection**, not always the command already started on the server. When the answer says it may have run, look before you repeat it.

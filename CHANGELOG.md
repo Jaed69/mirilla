@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- Saved actions: `mirilla action add shop restart-web --why "..." 'systemctl restart web'`, then `mirilla do shop restart-web --why "..."`. Only you save one, and each run asks you. `mirilla actions` lists them.
+- `mirilla put` changes a text file on a server after you see the difference, keeping a copy there. `mirilla undo` puts it back, and `mirilla changes` lists what was changed.
+
+### Changed
+
+- `actions`, `action`, `do`, `put`, `changes` and `undo` are words of Mirilla now, so no server can take these names.
+- `remove` says that the copies stay on the server; `setup --remove` also takes the saved actions.
+- After updating, run `mirilla setup` again from the new folder.
+
 ## 0.2.0
 
 ### Added

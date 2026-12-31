@@ -537,12 +537,13 @@ class Admin(unittest.TestCase):
                       "or mirilla remove", done.stderr)
 
     def test_plain_setup_without_the_window_programs_keeps_the_administrator_part(self):  # S16
-        root(PC, "rm -rf /root/newer; cp -r /opt/mirilla /root/newer; echo '# newer' >> /root/newer/local/admin-run; "
-                 "echo '# newer' >> /root/newer/server/mirilla-gate")
+        root(PC, "rm -rf /root/newer; cp -r /opt/mirilla /root/newer; for f in local/admin-run local/saved.py "
+                 "server/files.sh server/mirilla-gate; do echo '# newer' >> /root/newer/$f; done")
         newer = "SUDO_USER=dev MIRILLA_SEAL=host sh /root/newer/local/setup.sh"
 
         def administrator():
-            return root(PC, f"sha256sum {LIB}/local/admin-run {LIB}/local/register.sh /etc/mirilla/admin.pub "
+            return root(PC, f"sha256sum {LIB}/local/admin-run {LIB}/local/saved.py {LIB}/server/files.sh "
+                            f"{LIB}/local/register.sh /etc/mirilla/admin.pub "
                             f"/etc/mirilla/admin.cred {POLICY} /etc/systemd/system/mirilla-admin*.s*; "
                             "systemctl is-active mirilla-admin.socket mirilla-admin-stop.socket").stdout
 
