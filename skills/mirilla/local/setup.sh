@@ -44,6 +44,8 @@ remove() {
     [ "$(id -u)" = 0 ] || { echo "mirilla: run it through mirilla setup --remove" >&2; exit 1; }
     had_admin=
     [ ! -e "$etc/admin.cred" ] || had_admin=1
+    had_actions=
+    [ -z "$(ls -A "$etc/actions" 2>/dev/null)" ] || had_actions=1
     # One at a time: systemctl does nothing for any of them if one is missing.
     for socket in mirilla-ca mirilla-admin mirilla-admin-stop; do
         systemctl disable --now "$socket.socket" 2>/dev/null || true
@@ -71,6 +73,7 @@ remove() {
     echo "mirilla: removed from this computer; checked that nothing is left"
     echo "mirilla: the sealed key of its authority is destroyed too: nothing can sign with it again"
     [ -z "$had_admin" ] || echo "mirilla: the administrator key is destroyed too, and every approval ended"
+    [ -z "$had_actions" ] || echo "mirilla: the saved actions are gone too"
     echo "mirilla: your list of servers stays in ~/.config/mirilla, and the servers keep their access until" \
         "mirilla remove NAME USER@HOST (run it from the downloaded copy)"
 }
@@ -102,7 +105,7 @@ if [ -n "$admin" ]; then
 fi
 src=$(cd "$here/.." && pwd -P)
 programs='mirilla local/ca-sign local/admin-run server/mirilla-gate'
-texts='SKILL.md watch local/notify.py local/setup.sh local/register.sh local/mirilla-ca.socket local/mirilla-ca@.service
+texts='SKILL.md watch local/notify.py local/saved.py server/files.sh local/setup.sh local/register.sh local/mirilla-ca.socket local/mirilla-ca@.service
     local/mirilla-admin.socket local/mirilla-admin@.service local/mirilla-admin-stop.socket
     local/mirilla-admin-stop@.service local/io.github.jaed69.mirilla.policy server/install.sh server/admin-install.sh
     server/uninstall.sh'
@@ -121,8 +124,9 @@ copy 755 $programs
 # shellcheck disable=SC2086
 copy 644 $texts
 if [ -n "$kept" ]; then  # the administrator programs stay as they were: from our own copy, which is root's
-    for file in local/admin-run local/register.sh local/mirilla-admin.socket local/mirilla-admin@.service \
-        local/mirilla-admin-stop.socket local/mirilla-admin-stop@.service local/io.github.jaed69.mirilla.policy; do
+    for file in local/admin-run local/saved.py server/files.sh local/register.sh local/mirilla-admin.socket \
+        local/mirilla-admin@.service local/mirilla-admin-stop.socket local/mirilla-admin-stop@.service \
+        local/io.github.jaed69.mirilla.policy; do
         [ ! -f "$lib/$file" ] || cp -p "$lib/$file" "$lib.new/$file"
     done
 fi
@@ -147,6 +151,7 @@ key() {
 }
 key ca authority ""
 [ -z "$admin" ] || key admin "administrator key" " that has --admin"
+[ -z "$admin" ] || install -d -m 755 "$etc/actions"
 [ ! -d "$lib" ] || mv "$lib" "$lib.old"
 mv "$lib.new" "$lib" || { mv "$lib.old" "$lib"; exit 1; }
 rm -rf "$lib.old"

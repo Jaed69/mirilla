@@ -1,9 +1,10 @@
 #!/bin/sh
-# Stands in for zenity and notify-send. /tmp/answer holds what the user picks: once, window, deny, slow or stop.
+# Stands in for zenity and notify-send. /tmp/answer holds what the user picks: once, window, deny, slow, stop or blind.
 case $0 in
     *notify-send) printf '%s\n' "$*" >> /tmp/notified; exit 0 ;;
 esac
 id -un > /tmp/window
+[ "$(cat /tmp/answer)" != blind ] || exit 0  # it says yes without reading the text
 cat >> /tmp/window
 case $(cat /tmp/answer) in
     once) exit 0 ;;

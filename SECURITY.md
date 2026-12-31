@@ -13,6 +13,9 @@ These count as security problems:
 - running a command as root on a server without the password of the user, except inside the 10 minutes the user approved;
 - a command whose windows show something else than what runs, or that runs on another server than the one shown;
 - an approved command that leaves no trace in the server's log, or that `admin-stop` does not count;
+- saving, replacing, removing or running a saved action without the password of the user, or running another command than the one shown;
+- `put` or `undo` writing anything but the difference shown, another file than the one shown, or through a link;
+- what a file holds reaching the program that asked, or being read before the user typed the password;
 - what a server answers making your computer run something, or reaching a notification of the alerts with control characters or tags;
 - reading the key of the certificate authority, or the administrator key, without being root;
 - a question that leaves no trace in the server's log, except where the answer says so;

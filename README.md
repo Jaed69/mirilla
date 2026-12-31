@@ -99,6 +99,42 @@ During the 10 minutes each command shows a notification, and `mirilla admin-stop
 
 The key is sealed like the authority and only a root service opens it, so agents never see it. The list of these servers, with their addresses and host keys, also belongs to root, and an approval is good only for the exact entry you were shown. On the server, the `mirilla-admin` account runs the command through `sudo`, only after writing it in the log (`journalctl -t mirilla-admin`). On your computer `mirilla log` shows the last 100 lines of certificates and, apart, the last 100 of commands, with every refused request; `mirilla log --admin` shows only those. `mirilla mcp` never offers any of this.
 
+### Actions you save
+
+A command you ask for often can have a name. The agent may propose one; only you save it, by reading the exact command in a window and typing your password.
+
+```sh
+mirilla action add shop restart-web --why "the web hangs after a deploy" 'systemctl restart web'
+mirilla actions                                   # what is saved; agents can read this
+mirilla do shop restart-web --why "answers 502"   # asks you every time
+mirilla action remove shop restart-web --why "not used any more"
+```
+
+A saved command is fixed: nothing is filled in when it runs. Saving it gives no permission: `do` asks every time, never uses the 10 minutes and never starts them. The list belongs to root, in `/etc/mirilla/actions` on your computer; all users of the computer can read it, so put no password in it. Taking a server out takes its actions with it.
+
+### Changing a file, and going back
+
+```console
+$ mirilla put shop /etc/nginx/conf.d/shop.conf ./shop.conf --why "raise the upload limit"
+written on shop: /etc/nginx/conf.d/shop.conf (copy 20260107-101500-3fa2c1); to go back: mirilla undo shop 20260107-101500-3fa2c1 --why "..."
+$ mirilla changes shop                                    # what was changed, and if it is still in place
+$ mirilla undo shop 20260107-101500-3fa2c1 --why "it broke the uploads"
+```
+
+1. Your system asks for your password, to read the file on the server.
+2. A window shows the difference between what is there and what would be there. You write it or deny it.
+3. Your system asks for your password again, to write it.
+
+The agent never gets what the file holds: only your window does. A copy of the old file stays on the server, in `/var/backups/mirilla` (root only), and the file keeps its owner and mode. Nothing is written if the file changed after you saw it. `undo` also shows the difference first; if the file changed since, it refuses unless you add `--anyway`.
+
+It is for small text files that only root can move around:
+
+- up to 200 KB, without colours or symbols (a tab is shown as `⇥`), and up to 400 lines added and removed at once;
+- in folders that only root can change, such as those under `/etc`; no links, and no file with a second name;
+- not the files of passwords and keys, nor Mirilla's own.
+
+For anything else, use `mirilla admin`.
+
 **Two things go around the approval:** your user being in the `docker` group, which makes any of your programs root on your computer, and administrator keys without a passphrase that an agent can reach.
 
 A later plain `add` on the same address leaves this access as it is; run `add --admin` again to update it. To take only this out of a server, use `remove` and then `add` without `--admin`.
@@ -147,8 +183,8 @@ An answer that is not complete says so: a command that failed, took over 30 seco
 ## Update and take out
 
 - **Update:** `git pull`, run `setup` again from the folder, then `add` again for each server, with `--full` again if it had it (the mode is what the last `add` said) and with `--admin` again if it had that. A plain `setup` keeps and updates the administrator key and its service; if `zenity`, `notify-send` or `pkcheck` are gone, it updates the read-only part, leaves the administrator part as it was and says so.
-- **Out of a server:** `mirilla remove shop admin@203.0.113.7 -i KEY`. It takes out both accounts and checks that nothing is left. A `/usr/local/sbin/mirilla-gate` or `mirilla-admin` that Mirilla did not write is left, and said; `add` refuses to replace one. This takes out **the access of every computer**.
-- **Out of your computer:** `mirilla setup --remove`, after the servers. It also turns the alerts off and takes out the administrator key, its service and the approvals. Your list of servers stays in `~/.config/mirilla`, and what the alerts knew in `~/.local/state/mirilla`.
+- **Out of a server:** `mirilla remove shop admin@203.0.113.7 -i KEY`. It takes out both accounts and checks that nothing is left. The copies of files changed with `put` stay in `/var/backups/mirilla`; delete them yourself if you do not want them. A `/usr/local/sbin/mirilla-gate` or `mirilla-admin` that Mirilla did not write is left, and said; `add` refuses to replace one. This takes out **the access of every computer**.
+- **Out of your computer:** `mirilla setup --remove`, after the servers. It also turns the alerts off and takes out the administrator key, its service, the approvals and the saved actions. Your list of servers stays in `~/.config/mirilla`, and what the alerts knew in `~/.local/state/mirilla`.
 - **Several computers** can use the same server; each runs its own `setup` and `add`.
 - **No TPM chip:** run `sudo MIRILLA_SEAL=host sh mirilla/skills/mirilla/local/setup.sh` instead of `setup` (with `admin` at the end instead of `setup --admin`). It is weaker: whoever copies the whole disk can open the authority.
 
@@ -158,11 +194,11 @@ An answer that is not complete says so: a command that failed, took over 30 seco
 
 ## Tests
 
-`python3 -m unittest discover -s tests` runs everything in throwaway containers (Docker 28 or newer), with real OpenSSH, systemd, `sudo` and polkit, on Ubuntu 24.04, Ubuntu 26.04 and Debian 13; the server programs also run with the tools of Alpine. The approval windows are stood in for, so their look has no automatic test. The containers have no TPM chip, so that part has no automatic test either. Red Hat systems and SELinux are not tested.
+`python3 -m unittest discover -s tests` runs everything in throwaway containers (Docker 28 or newer), with real OpenSSH, systemd, `sudo` and polkit, on Ubuntu 24.04, Ubuntu 26.04 and Debian 13; the server programs also run with the tools of Alpine. The approval windows are stood in for, so their look has no automatic test; nor has the ACL or SELinux label of a changed file. The containers have no TPM chip, so that part has no automatic test either. Red Hat systems and SELinux are not tested.
 
 ## Next
 
-- Actions that you wrote down on the server, with fixed choices, to approve without judging a new command each time.
+- Approving from your phone, with its fingerprint.
 - Mac.
 - Your own questions for each server.
 
