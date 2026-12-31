@@ -3,15 +3,19 @@
 
 systemd starts it as root for each request; callers never see the administrator key. The request is one JSON line
 {"server", "why", "command"}; the answer is JSON lines: {"started"} first, then {"out"} and {"err"} in base64, then
-{"exit"} or {"refused"}. As "admin-run stop" it ends every approval, also one the user is still being asked for.
+{"exit"} or {"refused"}. As "admin-run stop" it ends every approval, also one the user is still being asked for,
+and answers {"running"}, the servers of the commands still running; asked {"running": true}, it cuts them and
+says {"cut"}.
 """
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
 import re
+import runpy
 import select
 import selectors
 import socket
@@ -20,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 REGISTRY = "/etc/mirilla/admin"
@@ -31,6 +36,11 @@ LONGEST = 1800  # seconds a command may take
 # What every window shows as it is. Other alphabets have invisible, blank or right-to-left characters.
 SHOWN = re.compile("[ -~\u00a1-\u00ac\u00ae-\u017f]*")
 ONCE, WINDOW, DENY = "Only this command", f"Anything for {MINUTES} minutes", "Deny"
+RUNNING = ".running-"  # a mark for each command on its way; names with a dot are never taken for approvals
+CUT = "cut with mirilla admin-stop --running; the command may still be running on the server"
+LEFT = "the caller left while its command ran"
+NOTIFY = runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "notify.py"))
+plain, harmless = NOTIFY["plain"], NOTIFY["harmless"]
 
 
 class Refused(Exception):
@@ -45,18 +55,23 @@ def answer(client, **message):
     client.sendall(json.dumps(message).encode() + b"\n")
 
 
-def request(client):
-    client.settimeout(10)
+def request(client, seconds=10):
+    """What the caller asks, if it says it whole in this time."""
+    deadline = time.monotonic() + seconds
     data = b""
-    while not data.endswith(b"\n"):
-        chunk = client.recv(65536)
-        if not chunk or len(data) > 65536:
-            raise Refused("incomplete request")
-        data += chunk
+    try:
+        while not data.endswith(b"\n"):
+            client.settimeout(max(deadline - time.monotonic(), 0.001))
+            chunk = client.recv(65536)
+            if not chunk or len(data) > 65536:
+                raise Refused("incomplete request")
+            data += chunk
+    except OSError:
+        raise Refused("incomplete request") from None
     client.settimeout(None)
     try:
         asked = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):
         asked = None
     if not isinstance(asked, dict):
         raise Refused("incomplete request")
@@ -119,22 +134,71 @@ def grant(name, listed):
     os.replace(path + ".new", path)
 
 
-def stop():
-    """The mark goes first: an approval on its way sees it, or its file is there to be deleted."""
-    with open(os.path.join(GRANTS, ".stopped"), "w", encoding="utf-8") as fh:
+def set_mark(mark):
+    with open(os.path.join(GRANTS, mark), "w", encoding="utf-8") as fh:
         fh.write(str(now()))
+
+
+def stop(client):
+    """The mark goes first: an approval on its way sees it, or its file is there to be deleted."""
+    set_mark(".stopped")
     for name in os.listdir(GRANTS):
         if not name.startswith("."):
             forget(name)
     note("every approval ended")
-
-
-def stopped_since(moment):
     try:
-        with open(os.path.join(GRANTS, ".stopped"), encoding="utf-8") as fh:
+        # An honest caller has already sent it. Idle ones must not fill this service, which the user may need.
+        cut = request(client, 1).get("running") is True
+    except Refused:
+        cut = False  # the approvals are ended whatever was asked
+    if cut:
+        set_mark(".cut")  # each running request looks for it, and ends its own connection
+    names = still_running()
+    if names:
+        note(f"{'cutting' if cut else 'still running'} on: {', '.join(names)}")
+    answer(client, running=names, cut=cut)
+
+
+def stopped_since(moment, mark=".stopped"):
+    try:
+        with open(os.path.join(GRANTS, mark), encoding="utf-8") as fh:
             return float(fh.read() or "inf") >= moment
     except FileNotFoundError:
         return False
+
+
+@contextlib.contextmanager
+def running(name):
+    """Count a command while it is on its way. The lock ends with this process, also one that is killed."""
+    path = os.path.join(GRANTS, RUNNING + secrets.token_hex(8))
+    with open(path + ".new", "w", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        fh.write(name)
+        fh.flush()
+        os.rename(path + ".new", path)  # seen only once it is locked
+        try:
+            yield
+        finally:
+            os.unlink(path)
+
+
+def still_running():
+    """The server of each command on its way. A mark that nobody locks was left by a killed service."""
+    names = []
+    for mark in os.listdir(GRANTS):
+        if not mark.startswith(RUNNING) or mark.endswith(".new"):
+            continue
+        try:
+            with open(os.path.join(GRANTS, mark), encoding="utf-8") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)  # shared: two stops never count each other
+                except BlockingIOError:
+                    names.append(fh.read())
+                else:
+                    forget(mark)
+        except FileNotFoundError:
+            pass  # it just ended
+    return sorted(names)
 
 
 def forget(name):
@@ -163,9 +227,9 @@ def wait(client, process, seconds):
         os.close(end)
 
 
-def scope(client, uid, name, host, why, command):
+def scope(client, uid, name, host, port, why, command):
     lines = command.count("\n") + 1
-    text = (f"An agent asks to run this AS ROOT on {name} ({host}).\n\n"
+    text = (f"An agent asks to run this AS ROOT on {name} ({host}, port {port}).\n\n"
             f"Why, in its own words: {why}\n\n"
             f"Command: {lines} line{'s' * (lines > 1)}, {len(command)} characters. Read it to the end.\n\n{command}\n")
     unit = f"mirilla-admin-ask-{secrets.token_hex(8)}"
@@ -189,11 +253,6 @@ def scope(client, uid, name, host, why, command):
     if code == 0:
         return ONCE
     return WINDOW if code == 1 and window.stdout.read().strip() == WINDOW else None
-
-
-def plain(text):
-    """Some windows read tags in a text, which could hide a part."""
-    return text.translate({ord("<"): "‹", ord(">"): "›", ord("&"): "＆"})
 
 
 def password(client, caller, name, command, chosen):
@@ -221,7 +280,7 @@ def password(client, caller, name, command, chosen):
         raise Refused("the user did not approve it; do not ask again unless the user says so")
 
 
-def approve(client, uid, caller, name, listed, host, why, command):
+def approve(client, uid, caller, name, listed, host, port, why, command):
     if granted(name, listed):
         return f"inside the {MINUTES} minutes"
     with open(os.path.join(GRANTS, ".asking"), "w", encoding="utf-8") as lock:
@@ -230,7 +289,7 @@ def approve(client, uid, caller, name, listed, host, why, command):
         except BlockingIOError:
             raise Refused("another request is waiting for the user; try again later") from None
         began = now()
-        chosen = scope(client, uid, name, host, why, command)
+        chosen = scope(client, uid, name, host, port, why, command)
         if not chosen:
             raise Refused("the user did not approve it, or the window could not open (see mirilla log); "
                           "do not ask again unless the user says so")
@@ -247,16 +306,18 @@ def approve(client, uid, caller, name, listed, host, why, command):
     return "once" if chosen == ONCE else f"first of {MINUTES} minutes"
 
 
-def gone(client):
+def gone(client, said="the caller left before the approval"):
     """An approval is for a caller that still waits."""
     try:
         if client.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b"":
-            raise Refused("the caller left before the approval")
+            raise Refused(said)
     except BlockingIOError:
         pass
+    except ConnectionError:
+        raise Refused(said) from None
 
 
-def run(client, name, listed, host, port, command):
+def run(client, name, listed, host, port, command, began):
     # The registration the user approved, also if "add" changes the list from now on.
     with tempfile.NamedTemporaryFile("w", encoding="utf-8") as known:
         known.write(listed)
@@ -270,12 +331,25 @@ def run(client, name, listed, host, port, command):
                                 *(f"-o{option}={value}" for option, value in settings.items()),
                                 f"mirilla-admin@{host}", "--", command],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        return relay(client, ssh)
+        return relay(client, ssh, began)
 
 
-def relay(client, ssh):
-    """Pass on what the command says, until it ends, it takes too long or its caller leaves."""
+def relay(client, ssh, began):
+    """Pass on what the command says, until it ends, it takes too long, its caller leaves or the user cuts it."""
     deadline = time.monotonic() + LONGEST
+    over, cut = threading.Event(), threading.Event()
+
+    def until_cut():
+        """Apart, so it also works while the other waits for a caller that does not read."""
+        while not over.wait(0.5):
+            if stopped_since(began, ".cut"):
+                cut.set()
+                ssh.kill()
+                if not over.wait(2):
+                    client.shutdown(socket.SHUT_RDWR)
+                return
+
+    threading.Thread(target=until_cut, daemon=True).start()
     try:
         with selectors.DefaultSelector() as ready:
             ready.register(ssh.stdout, selectors.EVENT_READ, "out")
@@ -289,7 +363,7 @@ def relay(client, ssh):
                 client.settimeout(left)  # for a caller that stops reading
                 for key, _ in ready.select(left):
                     if key.data is None:
-                        gone(client)
+                        gone(client, LEFT)
                         client.recv(65536)  # it sent more than it should: ignore it
                         continue
                     chunk = os.read(key.fd, 65536)
@@ -298,56 +372,100 @@ def relay(client, ssh):
                     else:
                         ready.unregister(key.fileobj)
                         open_ends -= 1
-        return ssh.wait()
+        code = ssh.wait()
+    except (Refused, ConnectionError) as exc:
+        if cut.is_set():
+            raise Refused(CUT) from None
+        if isinstance(exc, ConnectionError):
+            raise Refused(LEFT) from None
+        raise
     finally:
+        over.set()
         ssh.kill()
         ssh.wait()
+    if cut.is_set() and code < 0:
+        raise Refused(CUT)
+    return code
+
+
+def brief(text):
+    """What a caller said, for the log: one line, as JSON, cut."""
+    return json.dumps(text[:300] if isinstance(text, str) else None)
+
+
+def notify(uid, name, command):
+    """Inside the minutes of an approval, the user sees each command."""
+    text = command[:200] + "…" * (len(command) > 200)
+    try:
+        return subprocess.Popen(on_screen(uid, f"mirilla-admin-tell-{secrets.token_hex(8)}", "/usr/bin/notify-send",
+                                          "--app-name=mirilla", "--", f"Running as root on {name}", harmless(text)),
+                                stdin=subprocess.DEVNULL)
+    except OSError:
+        note(f"the notification of this command on {name} could not be shown")
+
+
+def shown(process, name):
+    try:
+        if process.wait(5) == 0:
+            return
+    except subprocess.TimeoutExpired:
+        process.kill()
+    note(f"the notification of this command on {name} could not be shown")
 
 
 def serve(client):
     pid, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    asked = request(client)
-    name, why, command = checked(asked)
-    listed, host, port = server(name)
-    with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
-        started = fh.read().rpartition(")")[2].split()[19]
-    try:
-        how = approve(client, uid, f"{pid},{started},{uid}", name, listed, host, why, command)
-    except Refused as exc:
-        note(f"refused on {name}: {json.dumps(command)}: {exc}")
-        raise
+    asked, began = {}, now()
+    with contextlib.ExitStack() as held:
+        try:
+            asked = request(client)
+            gone(client)
+            name, why, command = checked(asked)
+            listed, host, port = server(name)
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                started = fh.read().rpartition(")")[2].split()[19]
+            how = approve(client, uid, f"{pid},{started},{uid}", name, listed, host, port, why, command)
+            held.enter_context(running(name))
+            # Counted before this look: admin-stop either sees the mark or is seen here.
+            if stopped_since(began):
+                raise Refused("stopped with mirilla admin-stop")
+        except (Refused, OSError) as exc:
+            who = asked.get("server")
+            who = who if isinstance(who, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", who) else brief(who)
+            note(f"refused on {who}: {brief(asked.get('command'))}: {exc}")
+            raise
+        return execute(client, uid, name, listed, host, port, command, how, began, held)
+
+
+def execute(client, uid, name, listed, host, port, command, how, began, held):
     note(f"approved on {name}, {how}: {json.dumps(command)}")
-    shown = None
-    if how.startswith("inside"):
-        shown = subprocess.Popen(on_screen(uid, f"mirilla-admin-tell-{secrets.token_hex(8)}", "/usr/bin/notify-send",
-                                           "--app-name=mirilla", "--", f"Running as root on {name}",
-                                           plain(command[:200] + "…" * (len(command) > 200))),
-                                 stdin=subprocess.DEVNULL)
+    telling = notify(uid, name, command) if how.startswith("inside") else None
     try:
-        code = run(client, name, listed, host, port, command)
+        code = run(client, name, listed, host, port, command, began)
+        note(f"finished on {name} with {code}")
+        return code
     except (Refused, OSError) as exc:
         note(f"cut on {name}, it may still be running there: {exc}")
         raise
-    note(f"finished on {name} with {code}")
-    if shown:
-        try:
-            shown.wait(5)
-        except subprocess.TimeoutExpired:
-            shown.kill()
-    return code
+    finally:
+        held.close()  # it ended: admin-stop does not count it while its notification is slow
+        if telling:
+            shown(telling, name)
 
 
 def main():
     client = socket.socket(fileno=os.dup(0))
-    answer(client, started=True)  # without this line, the caller knows that nothing was run
+    with contextlib.suppress(ConnectionError):  # it left already: what it asked is still logged, or stopped
+        answer(client, started=True)  # without this line, the caller knows that nothing was run
     try:
         if sys.argv[1:] == ["stop"]:
-            stop()
+            stop(client)
             answer(client, exit=0)
         else:
             answer(client, exit=serve(client))
     except Refused as exc:
-        answer(client, refused=str(exc))
+        with contextlib.suppress(ConnectionError):  # it left: the log already says so
+            answer(client, refused=str(exc))
 
 
 if __name__ == "__main__":

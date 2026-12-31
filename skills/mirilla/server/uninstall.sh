@@ -17,9 +17,11 @@ our_folder() {
         { { [ "$name" = mirilla ] && [ -e "$home/slot1" ]; } || grep -qs "$program" "$home/.ssh/authorized_keys" ||
             [ -z "$(find "$home" -mindepth 1 ! -path "$home/.ssh")" ]; }
 }
-# take_out ACCOUNT PROGRAM RULE: one account with its folder, program and sudo rule.
+# Ours: a program with the line that every version of mirilla's has.
+our_program() { [ -f "$program" ] && [ ! -L "$program" ] && grep -q "$mark" "$program"; }
+# take_out ACCOUNT PROGRAM RULE MARK: one account with its folder, program and sudo rule.
 take_out() {
-    name=$1 program=$2 line=$3
+    name=$1 program=$2 line=$3 mark=$4
     home=/var/lib/$name
     sudoers=/etc/sudoers.d/$name
     staged=/usr/local/sbin/.${program##*/}.new
@@ -46,7 +48,8 @@ take_out() {
     members=${members% }
 
     if our_rule; then rm -f "$sudoers"; fi
-    rm -f "$program" "$staged"
+    if our_program; then rm -f "$program"; fi
+    rm -f "$staged"
     if [ "$folder" = ours ]; then
         rm -f "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys.new"
         # The lock files and the mark of the mode. What a command left in the other folder is never deleted.
@@ -73,22 +76,24 @@ take_out() {
 
     # Look again, and say what would not go.
     if our_rule; then still "$sudoers"; fi
-    for path in "$program" "$staged"; do
-        if [ -e "$path" ] || [ -L "$path" ]; then still "$path"; fi
-    done
+    if our_program; then still "$program"; fi
+    if [ -e "$staged" ] || [ -L "$staged" ]; then still "$staged"; fi
     if [ "$folder" = ours ] && { [ -e "$home" ] || [ -L "$home" ]; }; then still "$home"; fi
     if [ "$account" = ours ] && id "$name" >/dev/null 2>&1; then still "the account $name"; fi
     if [ "$group" = ours ] && getent group "$name" >/dev/null; then
         still "the group $name${members:+, which others are in: $members}"
     fi
     if [ -e "$sudoers" ] || [ -L "$sudoers" ]; then our_rule || kept "$sudoers"; fi
+    if [ -e "$program" ] || [ -L "$program" ]; then our_program || kept "$program"; fi
     [ "$account" != theirs ] || kept "the account $name"
     [ "$group" != theirs ] || kept "the group $name"
     [ "$folder" != theirs ] || kept "$home"
 }
 # The administrator account first: it matters most if something here fails.
-take_out mirilla-admin /usr/local/sbin/mirilla-admin 'mirilla-admin ALL=(root) NOPASSWD: ALL'
-take_out mirilla /usr/local/sbin/mirilla-gate 'mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate'
+take_out mirilla-admin /usr/local/sbin/mirilla-admin 'mirilla-admin ALL=(root) NOPASSWD: ALL' \
+    '^# Runs the command the user approved'
+take_out mirilla /usr/local/sbin/mirilla-gate 'mirilla ALL=(root) NOPASSWD: /usr/local/sbin/mirilla-gate' \
+    '^# mirilla-gate: the only program'
 [ -z "$left" ] || exit 4
 if [ -z "$foreign" ]; then echo "mirilla: removed; checked that nothing is left"
 else echo "mirilla: removed; checked that nothing of mirilla is left"; fi

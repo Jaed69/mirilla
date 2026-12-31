@@ -92,16 +92,36 @@ An agent then asks like this:
 mirilla admin shop --why "backups fail since Monday" 'systemctl restart backup'
 ```
 
-1. A window shows the server, the reason and the whole command. You pick **Only this command**, **Anything for 10 minutes** or **Deny**.
+1. A window shows the server with its host and port, the reason and the whole command. You pick **Only this command**, **Anything for 10 minutes** or **Deny**.
 2. Your system asks for your password, and its text says what you are allowing. Without it nothing runs.
 
-During the 10 minutes each command shows a notification, and `mirilla admin-stop` ends them at once. They are for that server, not for one agent: any program of your user can use them.
+During the 10 minutes each command shows a notification, and `mirilla admin-stop` ends them at once. They are for that server, not for one agent: any program of your user can use them. A command already running goes on: `admin-stop` says how many there are and on which servers, and `mirilla admin-stop --running` also cuts their connection (they may still go on at the server).
 
-The key is sealed like the authority and only a root service opens it, so agents never see it. The list of these servers, with their addresses and host keys, also belongs to root, and an approval is good only for the exact entry you were shown. On the server, the `mirilla-admin` account runs the command through `sudo`, only after writing it in the log (`journalctl -t mirilla-admin`); `mirilla log` shows it on your computer, with the refused ones. `mirilla mcp` never offers any of this.
+The key is sealed like the authority and only a root service opens it, so agents never see it. The list of these servers, with their addresses and host keys, also belongs to root, and an approval is good only for the exact entry you were shown. On the server, the `mirilla-admin` account runs the command through `sudo`, only after writing it in the log (`journalctl -t mirilla-admin`). On your computer `mirilla log` shows the last 100 lines of certificates and, apart, the last 100 of commands, with every refused request; `mirilla log --admin` shows only those. `mirilla mcp` never offers any of this.
 
 **Two things go around the approval:** your user being in the `docker` group, which makes any of your programs root on your computer, and administrator keys without a passphrase that an agent can reach.
 
 A later plain `add` on the same address leaves this access as it is; run `add --admin` again to update it. To take only this out of a server, use `remove` and then `add` without `--admin`.
+
+## Alerts
+
+A desktop notification when a service fails, a disk fills, a certificate is about to expire or a server stops answering. Only when something changes.
+
+```sh
+mirilla watch on                        # every 15 minutes; --every MINUTES, from 5 to 1440
+mirilla watch cert shop example.com     # warn 14 days before it expires; --remove takes it out
+mirilla watch                           # on or off, the last check, the open problems
+mirilla watch now                       # check at once
+mirilla watch hook ~/bin/to-my-phone    # also run your program, with the text on stdin; --remove
+mirilla watch off
+```
+
+- It only asks: the `needs attention` lines of `status` on every server, and `cert` for the domains you listed. Each question is in both logs, like any other.
+- A problem is said once, and once more when it is solved. A figure that moves (93% then 94%) is the same problem. One that hovers around its limit, such as memory or load, can come and go.
+- A server that does not answer is a problem only after two checks in a row. Without a network, nothing is said.
+- What the desktop or your program did not take is tried again at the next check, only there. Time the computer spends asleep does not count for the timer.
+- No program stays running: a systemd timer of your user starts each check, only while you are signed in (`loginctl enable-linger` changes that). With one server, a check took about 0.3 seconds and 18 MB of memory in the test containers. The state, in `~/.local/state/mirilla`, is written only when something changes.
+- You need `notify-send`, or a program of your own as `hook`.
 
 ## Why not the usual ways?
 
@@ -126,9 +146,9 @@ An answer that is not complete says so: a command that failed, took over 30 seco
 
 ## Update and take out
 
-- **Update:** `git pull`, run `setup` again from the folder, then `add` again for each server, with `--full` again if it had it (the mode is what the last `add` said) and with `--admin` again if it had that. A plain `setup` keeps and updates the administrator key and its service.
-- **Out of a server:** `mirilla remove shop admin@203.0.113.7 -i KEY`. It takes out both accounts and checks that nothing is left. This takes out **the access of every computer**.
-- **Out of your computer:** `mirilla setup --remove`, after the servers. It also takes out the administrator key, its service and the approvals. Your list of servers stays in `~/.config/mirilla`.
+- **Update:** `git pull`, run `setup` again from the folder, then `add` again for each server, with `--full` again if it had it (the mode is what the last `add` said) and with `--admin` again if it had that. A plain `setup` keeps and updates the administrator key and its service; if `zenity`, `notify-send` or `pkcheck` are gone, it updates the read-only part, leaves the administrator part as it was and says so.
+- **Out of a server:** `mirilla remove shop admin@203.0.113.7 -i KEY`. It takes out both accounts and checks that nothing is left. A `/usr/local/sbin/mirilla-gate` or `mirilla-admin` that Mirilla did not write is left, and said; `add` refuses to replace one. This takes out **the access of every computer**.
+- **Out of your computer:** `mirilla setup --remove`, after the servers. It also turns the alerts off and takes out the administrator key, its service and the approvals. Your list of servers stays in `~/.config/mirilla`, and what the alerts knew in `~/.local/state/mirilla`.
 - **Several computers** can use the same server; each runs its own `setup` and `add`.
 - **No TPM chip:** run `sudo MIRILLA_SEAL=host sh mirilla/skills/mirilla/local/setup.sh` instead of `setup` (with `admin` at the end instead of `setup --admin`). It is weaker: whoever copies the whole disk can open the authority.
 

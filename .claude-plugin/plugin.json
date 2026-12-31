@@ -1,6 +1,6 @@
 {
   "name": "mirilla",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Let your agent look at your Linux servers over SSH: read-only unless you approve a change with your password, no keys, five-minute certificates. The limit is on the server.",
   "author": { "name": "Jaed69", "url": "https://github.com/Jaed69" },
   "repository": "https://github.com/Jaed69/mirilla",

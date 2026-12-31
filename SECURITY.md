@@ -12,7 +12,8 @@ These count as security problems:
 - getting a certificate for another account, or one valid for longer than five minutes;
 - running a command as root on a server without the password of the user, except inside the 10 minutes the user approved;
 - a command whose windows show something else than what runs, or that runs on another server than the one shown;
-- an approved command that leaves no trace in the server's log;
+- an approved command that leaves no trace in the server's log, or that `admin-stop` does not count;
+- what a server answers making your computer run something, or reaching a notification of the alerts with control characters or tags;
 - reading the key of the certificate authority, or the administrator key, without being root;
 - a question that leaves no trace in the server's log, except where the answer says so;
 - a common shape of password or token that the logs show unhidden (use an invented one in the report).

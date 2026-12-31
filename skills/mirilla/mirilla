@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -15,7 +16,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -25,7 +28,7 @@ COPIED = ("mirilla", "SKILL.md", "local/setup.sh", "local/ca-sign", "local/miril
           "local/mirilla-ca@.service", "local/admin-run", "local/register.sh", "local/mirilla-admin.socket",
           "local/mirilla-admin@.service", "local/mirilla-admin-stop.socket", "local/mirilla-admin-stop@.service",
           "local/io.github.jaed69.mirilla.policy", "server/install.sh", "server/admin-install.sh",
-          "server/mirilla-gate", "server/uninstall.sh")
+          "server/mirilla-gate", "server/uninstall.sh", "local/notify.py", "watch")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "mirilla")
 SERVERS, KNOWN = os.path.join(CONFIG, "servers.json"), os.path.join(CONFIG, "known_hosts")
 CA_SOCKET = "/run/mirilla-ca.sock"
@@ -37,7 +40,7 @@ ADMIN_LIST = "/etc/mirilla/admin"
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 WORD = re.compile(r"[A-Za-z0-9_.@:-]+")
-COMMANDS = ("setup", "add", "remove", "list", "log", "mcp", "demo", "admin", "admin-stop")
+COMMANDS = ("setup", "add", "remove", "list", "log", "mcp", "demo", "admin", "admin-stop", "watch")
 RESERVED = COMMANDS + ("all",)  # no server takes these names
 AT_ONCE = 8  # servers asked at the same time
 PROTOCOLS = ("2024-11-05", "2025-06-18", "2025-11-25")  # of MCP, the latest last; 2025-03-26 asks for batches
@@ -54,10 +57,13 @@ def read(*parts):
 
 
 def write(path, text):
-    os.makedirs(CONFIG, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=CONFIG)
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder)
     with open(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())  # or a power cut could leave it empty
     os.replace(tmp, path)
 
 
@@ -109,7 +115,24 @@ def certificate(folder, label):
     return key
 
 
-def ask(name, words, **options):
+def cut_answer(command, most, timeout=120):
+    """Run it for a timer that nobody watches: an answer that is too long or too slow is never held whole."""
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        late = threading.Timer(timeout, process.kill)
+        late.start()
+        try:
+            said = process.stdout.read(most + 1)
+            whole = len(said) <= most and process.wait() >= 0
+        finally:
+            late.cancel()
+            process.kill()
+    if not whole:
+        return subprocess.CompletedProcess(command, 255, "", "")
+    return subprocess.CompletedProcess(command, process.returncode, said.decode(errors="replace"), "")
+
+
+def ask(name, words, most=None, **options):
     server = servers().get(name)
     if not server:
         raise Failed(f"unknown server: {name}; mirilla list shows them")
@@ -121,10 +144,12 @@ def ask(name, words, **options):
                     "GlobalKnownHostsFile": "/dev/null", "HostKeyAlias": name, "StrictHostKeyChecking": "yes",
                     "UpdateHostKeys": "no", "PreferredAuthentications": "publickey", "ConnectTimeout": "10",
                     "ServerAliveInterval": "15", "LogLevel": "ERROR"}
-        return subprocess.run(["ssh", "-F", "none", "-T", "-i", key, "-p", str(server["port"])]
-                              + [f"-o{option}={value}" for option, value in settings.items()]
-                              + [f"mirilla@{server['host']}", "--", *(words or ["help"])],
-                              stdin=subprocess.DEVNULL, **options)
+        command = (["ssh", "-F", "none", "-T", "-i", key, "-p", str(server["port"])]
+                   + [f"-o{option}={value}" for option, value in settings.items()]
+                   + [f"mirilla@{server['host']}", "--", *(words or ["help"])])
+        if most:
+            return cut_answer(command, most)
+        return subprocess.run(command, stdin=subprocess.DEVNULL, **options)
 
 
 def check_words(words):
@@ -254,7 +279,7 @@ def handle(method, params):
     if method == "initialize":
         asked = params.get("protocolVersion")
         return {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[-1], "capabilities": {"tools": {}},
-                "serverInfo": {"name": "mirilla", "version": "0.1.0"}}
+                "serverInfo": {"name": "mirilla", "version": "0.2.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -472,11 +497,11 @@ def register(*words, **options):
         raise Failed("root's list of servers on this computer was not changed; see the message above")
 
 
-def administer(path, **asked):
+def administer(path, got=None, **asked):
     """Ask the local service, which asks the user. Gives the exit code of the command."""
     started = []
     try:
-        return exchange(path, asked, started)
+        return exchange(path, asked, started, {} if got is None else got)
     except (ConnectionError, ValueError):  # ValueError: a line cut in the middle
         if started:
             raise Failed("the answer was cut, so it may have run or not; see mirilla log") from None
@@ -484,7 +509,7 @@ def administer(path, **asked):
         raise Failed(f"the service on this computer did not start, so {nothing}; try again or see mirilla log") from None
 
 
-def exchange(path, asked, started):
+def exchange(path, asked, started, got):
     with socket.socket(socket.AF_UNIX) as service:
         try:
             service.connect(path)
@@ -501,6 +526,8 @@ def exchange(path, asked, started):
                     raise Failed(message["refused"])
                 if "exit" in message:
                     return message["exit"]
+                if "running" in message:
+                    got.update(message)
                 for part, stream in (("out", sys.stdout.buffer), ("err", sys.stderr.buffer)):
                     if part in message:
                         stream.write(base64.b64decode(message[part]))
@@ -517,14 +544,43 @@ def cmd_admin(args):
 
 
 def cmd_admin_stop(args):
-    administer(STOP_SOCKET)
+    got = {}
+    administer(STOP_SOCKET, got, running=args.running)
     print("every approval ended; the next command asks again")
+    if "running" not in got:  # a service of an older version, which does not count
+        if args.running:
+            raise Failed("no connection was cut: run mirilla setup --admin to update the service")
+        return 0
+    names = got["running"]
+    if args.running and not got.get("cut"):
+        raise Failed("the service did not take the request to cut what runs now; run it again")
+    if names:
+        commands = f"{len(names)} command{'s' * (len(names) > 1)}"
+        where = ", ".join(sorted(set(names)))
+        if args.running:
+            print(f"cut the connection of {commands}, on {where}; {'they' if len(names) > 1 else 'it'} may go on at "
+                  "the server: look there before you repeat " + ("them" if len(names) > 1 else "it"))
+        else:
+            print(f"{commands} {'are' if len(names) > 1 else 'is'} still running, on {where}; to cut their "
+                  "connection: mirilla admin-stop --running")
     return 0
+
+
+def watching():
+    """The alerts, kept in their own file, with what they use of this one."""
+    return runpy.run_path(os.path.join(HERE, "watch")), types.SimpleNamespace(**globals())
+
+
+def cmd_watch(args):
+    watch, tool = watching()
+    return watch["run"](args, tool)
 
 
 def cmd_setup(args):
     script = os.path.join(HERE, "local", "setup.sh")
     if args.remove:
+        watch, tool = watching()
+        watch["off"](tool, quiet=True)  # the timer is the user's own: no root needed, and nothing left behind
         if subprocess.run(["sudo", "sh", script, "remove"]).returncode:
             raise Failed("this computer is not clean; see the message above")
         return 0
@@ -638,7 +694,11 @@ def cmd_add(args):
         except Failed as exc:
             raise Failed(f"{exc}. The server did change: run the same add again, or mirilla remove") from None
     elif moved(args.name, address):
-        register("remove", args.name)
+        try:
+            register("remove", args.name)
+        except Failed as exc:
+            raise Failed(f"{exc}. The server did change, and root's list here still has the old address: run the same "
+                         "add again, or mirilla remove") from None
         print(f"{args.name} has another address, so its administrator access ended here; add it again with --admin")
     save({**servers(), args.name: address}, args.name, keys)
     if ask(args.name, ["status"]).returncode == 255:  # ssh's own failure; a part of the answer may fail alone
@@ -676,9 +736,30 @@ def cmd_list(args):
 
 
 def cmd_log(args):
-    # By unit, which only systemd sets: failures show, and no program can write entries here with logger.
-    return subprocess.run(["journalctl", "--no-pager", "-u", "mirilla-ca@*", "-u", "mirilla-admin@*",
-                           "-u", "mirilla-admin-stop@*", "-n", "100", "-o", "short-iso"]).returncode
+    """The last lines of each kind apart, so many questions or refusals never push out what was run as root."""
+    # journalctl fails when patterns match no unit at all, so each kind also names its sockets.
+    admin = ["mirilla-admin@*", "mirilla-admin-stop@*", "mirilla-admin.socket", "mirilla-admin-stop.socket"]
+    # Not what systemd says of each request, two or three lines: these too would push the commands out.
+    kinds = [("certificates", ["mirilla-ca@*", "mirilla-ca.socket"], None),
+             ("refused commands", admin, "^refused on "),
+             ("commands as root", admin, r"^(?!refused on |Start(ed|ing) |Deactivated |mirilla-admin\S*: (Deactivated|"
+                                         r"Consumed) )")]
+    code = 0
+    for title, units, pattern in kinds[1:] if args.admin else kinds:
+        print(f"## {title}", flush=True)
+        # By unit, which only systemd sets: failures show, and no program can write entries here with logger.
+        command = ["journalctl", "--no-pager", *(f"--unit={unit}" for unit in units), "-n", "100", "-o", "short-iso"]
+        if not pattern:
+            code = max(code, subprocess.run(command).returncode)
+            continue
+        # With a pattern the last lines come only in reverse, and finding none counts as a failure.
+        done = subprocess.run([*command, "--reverse", f"--grep={pattern}"], capture_output=True, text=True,
+                              errors="replace")
+        print("".join(reversed(done.stdout.splitlines(True))), end="", flush=True)
+        print(done.stderr, end="", file=sys.stderr, flush=True)  # also "you may not see all of it"
+        if done.returncode and "-- No entries --" not in done.stdout:
+            code = max(code, done.returncode)
+    return code
 
 
 def main(argv):
@@ -698,13 +779,34 @@ def main(argv):
     # prog, or older Pythons would repeat the usage above in the help of each command.
     sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True, prog="mirilla")
     sub.add_parser("list", help="the servers").set_defaults(func=cmd_list)
-    sub.add_parser("log", help="certificates given and commands approved lately").set_defaults(func=cmd_log)
+    p = sub.add_parser("log", help="certificates given and commands approved lately")
+    p.add_argument("--admin", action="store_true", help="only the commands as root, also the refused ones")
+    p.set_defaults(func=cmd_log)
     p = sub.add_parser("admin", help="run a command as root on a server, if the user approves it with his password")
     p.add_argument("name")
     p.add_argument("--why", required=True, help="one line the user reads before deciding")
     p.add_argument("shell", metavar="COMMAND", help="one quoted text for sh, e.g. 'systemctl restart web'")
     p.set_defaults(func=cmd_admin)
-    sub.add_parser("admin-stop", help="end every 10-minute approval now").set_defaults(func=cmd_admin_stop)
+    p = sub.add_parser("admin-stop", help="end every 10-minute approval now, and say what still runs")
+    p.add_argument("--running", action="store_true",
+                   help="also cut the connection of the commands running now; they may go on at the server")
+    p.set_defaults(func=cmd_admin_stop)
+    p = sub.add_parser("watch", help="alerts: a notification when something changes on a server")
+    p.set_defaults(func=cmd_watch)
+    watch = p.add_subparsers(dest="action", metavar="ACTION", prog="mirilla watch",
+                             help="none: whether it is on, the last check and the open problems")
+    on = watch.add_parser("on", help="check with a timer of your user, while you are signed in")
+    on.add_argument("--every", type=int, default=15, metavar="MINUTES", help="from 5 to 1440; 15 if not said")
+    watch.add_parser("off", help="take the timer out")
+    watch.add_parser("now", help="check now, and notify what changed")
+    cert = watch.add_parser("cert", help="also warn when the certificate of a website is about to expire")
+    cert.add_argument("--remove", action="store_true", help="stop watching it")
+    cert.add_argument("server", metavar="SERVER")
+    cert.add_argument("domain", metavar="DOMAIN")
+    hook = watch.add_parser("hook", help="also run a program of yours with the text, e.g. to reach your phone")
+    which = hook.add_mutually_exclusive_group(required=True)
+    which.add_argument("program", metavar="PROGRAM", nargs="?", help="it reads the text from stdin")
+    which.add_argument("--remove", action="store_true", help="stop running it")
     sub.add_parser("mcp", help="an MCP server over stdio, for agents: list_servers and look").set_defaults(func=cmd_mcp)
     sub.add_parser("demo", help="try it on a throwaway server in Docker, with no setup").set_defaults(func=cmd_demo)
     p = sub.add_parser("setup", help="[user] prepare this computer, once; --remove takes mirilla out of it")
