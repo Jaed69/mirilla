@@ -39,8 +39,8 @@ ACTIONS = "/etc/mirilla/actions"
 COPIES = "/var/backups/mirilla"
 # The one answer for whatever happens once the file was read: it tells nothing of it.
 UNSEEN = ("mirilla: nothing was written: the user did not approve it, or the change could not be shown. A file can be "
-          "changed this way if it is text of up to 200 KB without symbols, with up to 400 changed lines, in "
-          "folders that only root can change; mirilla log says why. Do not ask again unless the user says so\n")
+          "changed this way if it is text of up to 200 KB without symbols, with up to 400 changed lines and no 20 "
+          "spaces in a row near them, in folders that only root can change; mirilla log says why. Do not ask again unless the user says so\n")
 
 
 class Saved(unittest.TestCase):
@@ -70,11 +70,11 @@ class Saved(unittest.TestCase):
         return started
 
     def until_shown(self, text):
-        for _ in range(100):
+        for _ in range(200):
             if text in self.seen("window"):
                 return
             time.sleep(0.1)
-        self.fail("the window did not show " + text)
+        self.fail(f"the window did not show {text}: {self.seen('window')}\n{self.log()[-2000:]}")
 
     def seen(self, name):
         return root(PC, f"cat /tmp/{name} 2>/dev/null || true").stdout
@@ -435,6 +435,8 @@ class Saved(unittest.TestCase):
             if root(SERVER, "pgrep -f '^sleep 5'", check=False).returncode == 0:
                 break
             time.sleep(0.1)
+        else:
+            self.fail("the write did not start")
         self.assertEqual(agent("admin-stop", "--running").returncode, 0)
         self.assertEqual(started.wait(20), 1)
         self.assertRegex(self.log(), r'cut on box, put "/srv/t/a", copy \S+; mirilla changes box shows if it was written: '
@@ -449,6 +451,38 @@ class Saved(unittest.TestCase):
         self.assertEqual(done.stderr, UNSEEN)
         self.assertIn("401 changed lines", self.log())
         self.number(self.put("/srv/t/a", lines.replace("line 400\n", "")))
+        # Many short lines that repeat, all of them others: refused at once, not after a long comparison.
+        self.server("/srv/t/b", "".join(f"{n % 300}\n" for n in range(40000)))
+        began = time.monotonic()
+        self.assertEqual(self.put("/srv/t/b", "".join(f"n{n % 300}\n" for n in range(40000))).stderr, UNSEEN)
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertIn("at least 80000 changed lines", self.log())
+
+    def test_the_list_says_how_many_older_ones_there_are(self):  # S19
+        self.server("/srv/t/a", "zero\n")
+        number = self.number(self.put("/srv/t/a", "one\n"))
+        root(SERVER, f"cd {COPIES}; for n in $(seq 100000 100201); do mkdir 20000101-000000-$n; "
+                     f"cp {number}/record 20000101-000000-$n/; done")
+        rows = self.m("changes", "box").stdout.splitlines()
+        self.assertEqual((len(rows), rows[0]), (201, "3 older ones are not listed; their copies are kept too"))
+        self.assertTrue(rows[-1].startswith(number), rows[-1])
+
+    def test_a_write_whose_caller_is_gone_leaves_nothing_half_done(self):  # S19
+        self.server("/srv/t/a", "old\n")
+        self.shim(SERVER, "chown", "sleep 4; exit 1")
+        self.local("new\n")
+        started = self.start("put", "box", "/srv/t/a", "/home/dev/new", "--why", "x", answer="once")
+        for _ in range(150):
+            if root(SERVER, "pgrep -f '^sleep 4'", check=False).returncode == 0:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the write did not start")
+        self.assertEqual(agent("admin-stop", "--running").returncode, 0)
+        started.wait(20)
+        time.sleep(6)
+        self.assertEqual(root(SERVER, f"ls -A /srv/t; ls {COPIES}").stdout, "a\n")
+        self.assertEqual(self.read("/srv/t/a"), "old\n")
 
     def test_a_file_that_changed_in_between_is_not_written(self):  # S19
         for first, between in (("old\n", "echo theirs > /srv/t/a"), (None, "echo theirs > /srv/t/a"),

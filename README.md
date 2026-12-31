@@ -129,7 +129,7 @@ The agent never gets what the file holds: only your window does. A copy of the o
 
 It is for small text files that only root can move around:
 
-- up to 200 KB, without colours or symbols (a tab is shown as `⇥`), and up to 400 lines added and removed at once;
+- up to 200 KB, without colours or symbols (a tab is shown as `⇥`), up to 400 lines added and removed at once, and no 20 spaces in a row near them;
 - in folders that only root can change, such as those under `/etc`; no links, and no file with a second name;
 - not the files of passwords and keys, nor Mirilla's own.
 

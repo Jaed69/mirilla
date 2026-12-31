@@ -103,6 +103,7 @@ change() {
     copy='' tmp='' placing='' done_=''
     trap finish EXIT
     trap 'exit 1' HUP INT TERM
+    trap '' PIPE  # nobody may be listening any more, and what is half done must still be cleaned
     read -r before
     read -r after
     use "$of"

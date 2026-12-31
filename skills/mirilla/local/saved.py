@@ -4,6 +4,7 @@ admin-run loads it and hands itself over as "core". All of it asks every time: i
 of an approval. What a request says and what a server answers are both data that may be hostile."""
 
 import base64
+import collections
 import contextlib
 import difflib
 import hashlib
@@ -27,8 +28,8 @@ SECRET = re.compile(r"""/(etc/(shadow|gshadow|sudoers|security/opasswd|mirilla)|
     |.*/(g?shadow(-|\.[^/]*)?|id_(?![^/]*\.pub$)[^/]*|[^/]*[_.]key)$""", re.VERBOSE)
 # The one answer for whatever happens once a file was read: it tells nothing of it.
 UNSEEN = ("nothing was written: the user did not approve it, or the change could not be shown. A file can be changed "
-          "this way if it is text of up to 200 KB without symbols, with up to 400 changed lines, in folders "
-          "that only root can change; mirilla log says why. Do not ask again unless the user says so")
+          "this way if it is text of up to 200 KB without symbols, with up to 400 changed lines and "
+          "no 20 spaces in a row near them, in folders that only root can change; mirilla log says why. Do not ask again unless the user says so")
 
 
 class Told(Exception):
@@ -166,6 +167,7 @@ def do(r):
     def act():
         r.held.enter_context(r.core.running(r.name))
         if r.core.stopped_since(r.began):
+            r.core.note(f"refused on {r.name}: the saved action {action}: stopped with mirilla admin-stop")
             raise r.core.Refused("stopped with mirilla admin-stop")
         r.core.note(f"saved action {action} on {r.name}")
         return r.core.execute(r.client, r.uid, r.name, r.listed, r.host, r.port, command, "once", r.began, r.held)
@@ -242,9 +244,13 @@ def text_of(core, data):
 
 def difference(core, old, new):
     """The whole unified diff, after how much it changes. A file that is not there is None."""
+    before, after = ((text or "").splitlines(True) for text in (old, new))
+    counted, wanted = collections.Counter(before), collections.Counter(after)
+    least = sum(((counted - wanted) + (wanted - counted)).values())
+    if least > MOST_LINES:  # said at once: comparing them would take long, with everybody else waiting
+        raise core.Refused(f"at least {least} changed lines, more than a window shows well ({MOST_LINES})")
     lines = [line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
-             for line in difflib.unified_diff((old or "").splitlines(True), (new or "").splitlines(True),
-                                              "now", "after")]
+             for line in difflib.unified_diff(before, after, "now", "after")]
     removed, added = (sum(line[0] == sign for line in lines[2:]) for sign in "-+")
     changed = removed + added
     if changed > MOST_LINES:

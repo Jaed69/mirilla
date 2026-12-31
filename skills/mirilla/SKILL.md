@@ -86,7 +86,7 @@ mirilla undo NAME ID --why "it broke the uploads"
 
 Use these, not `admin`, to change a text file: the user sees the difference and a copy is kept. Write the whole new file in LOCALFILE; `put` replaces the file. You do not get the old content, so build the new one from what you know, or ask the user for it. The user types a password twice and reads a window: allow six minutes.
 
-- Only text of up to 200 KB without symbols, up to 400 changed lines, in folders that only root can change (such as `/etc`), no links. Anything else, and files of keys or passwords, is refused: say so to the user.
+- Only text of up to 200 KB without symbols, up to 400 changed lines with no 20 spaces in a row near them, in folders that only root can change (such as `/etc`), no links. Anything else, and files of keys or passwords, is refused: say so to the user.
 - A refusal does not say why, on purpose. `mirilla log --admin` does; if you cannot read it, ask the user to.
 - `undo` refuses if the file changed since. Add `--anyway` only if the user agrees to lose what was done after.
 
